@@ -20,9 +20,9 @@
 
 | 你的情况 | 下载 |
 | --- | --- |
-| 有兼容的 NVIDIA 显卡，可加速分析 | [NVIDIA 安装程序](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup.exe) · [分卷 1](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup-1.bin) · [分卷 2](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup-2.bin) · [分卷 3](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup-3.bin) |
+| 有兼容的 NVIDIA 显卡 · **全部下载（4 个文件）** | [1/4 安装程序](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup.exe) · [2/4 分卷 1](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup-1.bin) · [3/4 分卷 2](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup-2.bin) · [4/4 分卷 3](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup-3.bin) |
 | 没有兼容的 NVIDIA 显卡 | [CPU 单文件安装包](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-cpu-offline-setup.exe) |
-| 已安装正式版 1.2.0，想升级到 1.3.0 NVIDIA 版 | [单文件更新包](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-update-from-1.2.0.exe) |
+| 已安装正式版 1.2.0，想升级到 1.3.0 NVIDIA 版 | [仅升级 · 单文件更新包](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-update-from-1.2.0.exe) |
 
 将 NVIDIA 安装程序和三个分卷放在同一个文件夹，再运行 `.exe`。升级前先退出 VocalPitchLab。[安装与常见问题](docs/INSTALLATION.md)
 
@@ -68,9 +68,9 @@ Import a song, separate the vocals, and see the pitch of each phrase. VocalPitch
 
 | Your setup | Download |
 | --- | --- |
-| A compatible NVIDIA GPU for faster analysis | [NVIDIA installer](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup.exe) · [Part 1](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup-1.bin) · [Part 2](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup-2.bin) · [Part 3](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup-3.bin) |
+| Compatible NVIDIA GPU · **download all 4 files** | [1/4 Installer](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup.exe) · [2/4 Part 1](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup-1.bin) · [3/4 Part 2](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup-2.bin) · [4/4 Part 3](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-setup-3.bin) |
 | No compatible NVIDIA GPU | [Single-file CPU installer](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-cpu-offline-setup.exe) |
-| Upgrading the official 1.2.0 release to 1.3.0 NVIDIA | [Single-file update](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-update-from-1.2.0.exe) |
+| Upgrading the official 1.2.0 release to 1.3.0 NVIDIA | [Update only · single file](https://github.com/Atal1a/VocalPitchLab/releases/download/v1.3.0/VocalPitchLab-1.3.0-windows-x64-update-from-1.2.0.exe) |
 
 Put the NVIDIA installer and all three parts in the same folder, then run the `.exe`. Close VocalPitchLab before updating. [Installation and troubleshooting](docs/INSTALLATION.en.md)
 
