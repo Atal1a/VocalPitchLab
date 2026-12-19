@@ -1,5 +1,6 @@
 """Hardware-adaptive separation execution; model settings stay unchanged."""
-from functools import lru_cache
+from contextlib import contextmanager
+from functools import cache, lru_cache
 
 VERSION='amp-sdpa-v1'
 
@@ -32,6 +33,32 @@ def configure_attention(instance):
     for module in instance.model_run.modules():
         if isinstance(module,Attend):
             module.cuda_config=FlashAttentionConfig(True,True,True)
+
+@contextmanager
+def cpu_rotations(lead):
+    """Use the pinned models' full-head FP32 rotary embeddings in the sequential worker."""
+    import torch
+    from audio_separator.separator.uvr_lib_v5.roformer import bs_roformer, mel_band_roformer
+    from audio_separator.separator.uvr_lib_v5.roformer.rotary import _float32_frequencies
+
+    @cache
+    def factors(embedding, length):
+        # Each pair shares an angle. All layers reuse the same time and frequency embeddings.
+        angles = _float32_frequencies(embedding, seq_len=length, device=torch.device('cpu'))[:, ::2]
+        return torch.complex(angles.cos(), angles.sin())
+
+    def rotate(embedding, tensor):
+        # The packed Q/K projections already contain adjacent real/imaginary pairs.
+        pairs = torch.view_as_complex(tensor.unflatten(-1, (-1, 2)))
+        return torch.view_as_real(pairs * factors(embedding, tensor.shape[-2])).flatten(-2)
+
+    module = bs_roformer if lead else mel_band_roformer
+    original = module._rotate_queries_or_keys
+    module._rotate_queries_or_keys = rotate
+    try:
+        yield
+    finally:
+        module._rotate_queries_or_keys = original
 
 def precision_failure(error):
     if isinstance(error,NotImplementedError):return True

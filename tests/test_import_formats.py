@@ -56,11 +56,27 @@ class ImportFormatTests(unittest.TestCase):
             output = StringIO()
             with self.subTest(stems_only=stems_only), patch('sys.stdin', [json.dumps(request)]), redirect_stdout(output):
                 with patch('vocalpitchlab.audio.audio_io.audio_stream_count', return_value=0) as probe:
-                    self.assertEqual(run_jobs(), 1)
+                    self.assertEqual(run_jobs(), 0)
                 probe.assert_called_once_with(Path(request['source']))
                 prefix, payload = output.getvalue().strip().split(' ', 1)
                 self.assertEqual(prefix, 'VPL_JOB_DONE')
-                self.assertEqual(json.loads(payload), dict(id='test-video', code=1, error='这个文件没有音轨，请换一个文件。'))
+                self.assertEqual(json.loads(payload), dict(id='test-video', code=1, error='这个文件没有音轨，请换一个文件。', reusable=True))
+
+    def test_only_preflight_rejections_can_keep_the_worker(self):
+        from vocalpitchlab.analysis.analysis_worker import run_jobs
+        from vocalpitchlab.analysis.analyze_song import NoAudioTrack
+        batch = [json.dumps(dict(id=name, source=name, result_file='unused')) for name in
+                 ('first.wav', 'silent.mp4', 'second.wav', 'broken.wav', 'last.wav')]
+        output = StringIO()
+        with patch('sys.stdin', batch), redirect_stdout(output), patch('traceback.print_exc'), \
+                patch('vocalpitchlab.analysis.analyze_song.execute',
+                      side_effect=[None, NoAudioTrack('silent'), None, RuntimeError('inference failed')]):
+            self.assertEqual(run_jobs(), 1)
+        events = [json.loads(line.split(' ', 1)[1]) for line in output.getvalue().splitlines()]
+        self.assertEqual([(e['id'], e['code']) for e in events],
+                         [('first.wav', 0), ('silent.mp4', 1), ('second.wav', 0), ('broken.wav', 1)])
+        self.assertTrue(events[1]['reusable'])
+        self.assertNotIn('reusable', events[-1])
 
 
 if __name__ == '__main__':

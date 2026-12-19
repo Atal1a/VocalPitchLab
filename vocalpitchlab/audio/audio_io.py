@@ -70,30 +70,71 @@ def separate(audio, sr, device):
         torch.cuda.empty_cache()
     return result
 
-def track(audio, sr, method, device, threshold=0.21):
+def pitch_samples(audio, sr):
+    import librosa
+    mono = audio.mean(axis=1) if audio.ndim == 2 else audio
+    return mono if sr == 16000 else librosa.resample(mono, orig_sr=sr, target_sr=16000)
+
+def track(audio, sr, method, device, threshold=0.21, *, progress=None, edge_file=None):
     import numpy as np
     import librosa
     import torch
     import torchcrepe
-    y = librosa.resample(audio.mean(axis=1), orig_sr=sr, target_sr=16000)
+    y = pitch_samples(audio, sr)
     if method == 'pyin':
         f0, voiced, confidence = librosa.pyin(y, sr=16000, fmin=65, fmax=1100,
                                             frame_length=1024, hop_length=160)
         raw = f0.copy()
     else:
         from vocalpitchlab.runtime.resource_policy import batches, is_oom, clear
+        if edge_file is not None:
+            low = int(torchcrepe.convert.frequency_to_bins(torch.tensor(65.)))
+            high = int(torchcrepe.convert.frequency_to_bins(torch.tensor(1100.), torch.ceil))
+
+        def decode_batch(probabilities):
+            nonlocal done
+            if edge_file is not None:
+                # Save edge candidates before restoring the usual Viterbi band. Changing
+                # its search space also changes the voicing evidence for ordinary notes.
+                strength, peak = probabilities.max(dim=1)
+                upper, index = probabilities[:, high:].max(dim=1)
+                use_upper = upper >= strength * .5
+                index = torch.where(use_upper, index + high, peak)
+                value = torch.where(use_upper, upper, strength)
+                value = torch.where((index < low) | (index >= high), value, 0.)
+                edges.append(torch.stack((index, value)).cpu())
+                probabilities[:, :low] = -torch.inf
+                probabilities[:, high:] = -torch.inf
+            result = torchcrepe.decode.viterbi(probabilities)
+            if progress is not None:
+                done += 1
+                progress.update(done, total)
+            return result
         for attempt_device,batch in [(device,b) for b in batches(device)]+([('cpu',32)] if device=='cuda' else []):
             if attempt_device=='cpu' and device=='cuda':
                 from vocalpitchlab.runtime.resource_policy import cpu_fallback
                 cpu_fallback()
             try:
+                if progress is not None:
+                    # torchcrepe pads the input and decodes each batch once.
+                    total = 1 + (len(y) // 160) // batch
+                    done = 0
+                    progress.update(done, total)
+                edges = []
+                fmin, fmax = (32., 2000.) if edge_file is not None else (65., 1100.)
                 pitch,periodicity=torchcrepe.predict(torch.from_numpy(y)[None],16000,hop_length=160,
-                    fmin=65,fmax=1100,model=method,batch_size=batch,device=attempt_device,return_periodicity=True)
+                    decoder=decode_batch, fmin=fmin, fmax=fmax, model=method, batch_size=batch,
+                    device=attempt_device,return_periodicity=True)
                 break
             except RuntimeError as error:
                 if not is_oom(error):raise
                 clear();print('VPL_RESOURCE: reducing pitch batch or using CPU',flush=True)
         else:raise RuntimeError('Pitch inference exhausted allocation retries')
+        if edge_file is not None:
+            # Use bin centres directly: torchcrepe's display conversion adds random dither.
+            bins, strength = torch.cat(edges, dim=-1)[:, 0].numpy()
+            hz = 10 * 2 ** ((1997.3794084376191 + torchcrepe.CENTS_PER_BIN * bins) / 1200)
+            np.savez(edge_file, hz=hz, strength=strength)
         periodicity = torchcrepe.filter.median(periodicity, 3)
         raw = pitch[0].cpu().numpy().copy()
         confidence = periodicity[0].cpu().numpy()

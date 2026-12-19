@@ -1,6 +1,7 @@
 """Qt Quick frontend bridge. Analysis stays in the existing Python worker."""
-import csv,hashlib,json,sys,uuid,subprocess,math,os,time,re
-from collections import OrderedDict, defaultdict
+import csv,hashlib,json,sys,uuid,subprocess,math,os,time,re,shutil
+from collections import OrderedDict, defaultdict, deque
+from functools import cmp_to_key
 from zipfile import BadZipFile
 from vocalpitchlab.audio import VIDEO_FORMATS
 from vocalpitchlab.analysis.recording import decoded_hash, prepared_original, recording_request, same_recording, source_signature
@@ -16,13 +17,14 @@ from vocalpitchlab.ui.plot_layers import PlotLayers
 os.environ.setdefault('QSG_RENDER_LOOP','basic')
 from pathlib import Path
 import numpy as np
-from PySide6.QtCore import QObject,Signal,Slot,Property,Qt,QEvent,QUrl,QTimer,QProcess,QProcessEnvironment,QLockFile,QRectF,QElapsedTimer,QStandardPaths,QThread
+from PySide6.QtCore import QCollator,QObject,Signal,Slot,Property,Qt,QEvent,QUrl,QTimer,QProcess,QProcessEnvironment,QLockFile,QRectF,QElapsedTimer,QStandardPaths,QThread
 from PySide6.QtGui import QGuiApplication,QColor,QPen,QPainterPath,QFont,QFontDatabase,QImage,QPainter,QLinearGradient,QIcon
 from PySide6.QtQml import qmlRegisterType
-from PySide6.QtQuick import QQuickPaintedItem
+from PySide6.QtQuick import QQuickPaintedItem, QQuickWindow
 from PySide6.QtMultimedia import QMediaPlayer,QAudioOutput
 
 ROOT=APP_ROOT
+MAX_PITCH_SPAN = 7 * 12
 prepare()
 FORMATS={'.mp3','.wav','.flac','.m4a','.aac','.ogg','.wma','.aiff'} | VIDEO_FORMATS
 LABELS={'crepe_full':'CREPE 完整版','crepe_tiny':'CREPE 轻量版','rmvpe_vocals':'RMVPE','tuned_vocals':'调参候选'}
@@ -30,11 +32,47 @@ COLORS={'crepe_full':'#0072b2','crepe_tiny':'#b45309','rmvpe_vocals':'#b01874','
 PITCH_MODES={'fusion':'tuned_vocals','crepe':'crepe_full','rmvpe':'rmvpe_vocals','tracked':'rmvpe_tracked','fcpe':'fcpe'}
 LABELS.update(rmvpe_tracked='RMVPE 连续',fcpe='FCPE');COLORS.update(rmvpe_tracked='#0072b2',fcpe='#b01874')
 def clock(t):return f'{int(t)//60:02d}:{t%60:05.2f}'
+
+
+def elapsed_time(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    return f'{minutes:02d}:{seconds:02d}'
+
+
 def note(m):
     if not np.isfinite(m):return '—'
     n=int(round(m));return ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'][n%12]+str(n//12-1)
-def write_json(path,value):
-    temp=path.with_suffix('.tmp');temp.write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf-8');temp.replace(path)
+def write_json(path,value,*,indent=2):
+    temp=path.with_suffix('.tmp');temp.write_text(json.dumps(value,ensure_ascii=False,indent=indent),encoding='utf-8');temp.replace(path)
+
+
+def read_library(path):
+    data = json.loads(path.read_text(encoding='utf-8-sig'))
+    if (not isinstance(data, dict) or not isinstance(data.get('songs'), list)
+            or not isinstance(data.get('jobs', []), list) or not isinstance(data.get('settings', {}), dict)
+            or not isinstance(data.get('last_song', 0), int)
+            or any(not isinstance(s, dict) or not {'name', 'duration'} <= s.keys() for s in data['songs'])
+            or any(not isinstance(j, dict) or not {'id', 'state', 'source'} <= j.keys() for j in data.get('jobs', []))):
+        raise ValueError('Invalid library index')
+    return data
+
+
+def read_view(path, song):
+    try:
+        view = json.loads(path.read_text(encoding='utf-8-sig')) if path.is_file() else song.get('view', {})
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(view, dict):
+        return {}
+    result = {}
+    for key in ('position', 'span', 'detailSpan', 'low', 'high'):
+        value = view.get(key)
+        if type(value) in (float, int) and abs(value) <= sys.float_info.max:
+            result[key] = value
+    if isinstance(view.get('source'), str):
+        result['source'] = view['source']
+    return result
+
 def local_path(value):return Path(QUrl(value).toLocalFile()) if str(value).startswith('file:') else Path(value)
 
 
@@ -42,13 +80,57 @@ def source_key(source):
     return os.path.normcase(os.path.abspath(source)) if source else ''
 
 
+def pending_match(job, signature, separation, stems_only):
+    if job.get('signature') != signature:
+        return False
+    # A quick analysis cannot provide stems from a separation model.
+    return job.get('separation') == separation if stems_only else not job.get('stems_only')
+
+
+def audio_files(song):
+    """Pair the playable tracks with their own stage, including unsplit vocals."""
+    audio = song.get('audio', {})
+    mode = song.get('algorithm', {}).get('separation')
+    stages = song.get('stage_cache', {})
+    for path, stage in ((audio.get('original'), 'decode'),
+                        (audio.get('vocals'), 'lead' if mode in ('mel_bs', 'bs_only') else 'vocals'),
+                        (song.get('full_vocals'), 'vocals')):
+        if path:
+            yield path, stages.get(stage, {}).get('content', {}).get('audio')
+
+
+def playable_audio(song, damaged=()):
+    import soundfile as sf
+    audio = song.get('audio', {})
+    if not audio.get('original') or not audio.get('vocals'):
+        return False
+    expected = song.get('duration')
+    try:
+        for path in dict(audio_files(song)):
+            if path in damaged:
+                return False
+            info = sf.info(path)
+            if info.frames <= 0 or (expected is not None and abs(info.duration - expected) > .05):
+                return False
+            if expected is None:
+                expected = info.duration
+    except (OSError, sf.LibsndfileError):
+        return False
+    return True
+
+
+def complete_stems(song, damaged=()):
+    from vocalpitchlab.audio.stem_export import stem_sources
+    # A missing WAV can leave individual tracks exportable, but not the full set.
+    expected = 3 if song['algorithm']['separation'] == 'mel_bs' else 2
+    return playable_audio(song, damaged) and len(stem_sources(song)) == expected
+
+
 def load_song_result(song):
     from vocalpitchlab.analysis.presentation_results import read_curve
 
-    audio = song['audio']
-    for path in [audio['original'], audio['vocals'], *([song['full_vocals']] if song.get('full_vocals') else [])]:
-        if not Path(path).is_file():
-            raise FileNotFoundError(path)
+    if not playable_audio(song):
+        raise ValueError('Invalid playback audio')
     curves = {k: p for k, p in song['curves'].items() if Path(p).is_file()}
     if song.get('result_format') == 2 and len(curves) != len(song['curves']):
         raise ValueError('Missing analysis curve')
@@ -88,6 +170,57 @@ def combined_versions(*songs):
     return versions
 
 
+class LibraryTags(QThread):
+    """Read the cached recording headers once, without decoding samples on the UI thread."""
+
+    def __init__(self, paths, parent):
+        super().__init__(parent)
+        self.paths = paths
+        self.tags = {}
+
+    def run(self):
+        import soundfile as sf
+        for path in self.paths:
+            if self.isInterruptionRequested():
+                return
+            try:
+                with sf.SoundFile(path) as audio:
+                    self.tags[path] = (audio.title + ' ' + audio.artist).casefold()
+            except (OSError, sf.LibsndfileError, UnicodeDecodeError):
+                # A recording with missing or unreadable tags is still searchable by name.
+                self.tags[path] = ''
+
+
+class ImportHashes(QThread):
+    """Verify matching sources and their published audio outside the UI thread."""
+    def __init__(self, paths, results, known, parent):
+        super().__init__(parent)
+        self.paths = paths
+        self.results = results
+        self.known = known
+
+    def run(self):
+        for path in self.paths:
+            if self.isInterruptionRequested():
+                return
+            try:
+                signature = source_signature(path)
+                source_hash = digest_file(path, self.isInterruptionRequested)
+            except OSError:
+                self.results[path] = None
+                continue
+            damaged = set()
+            for audio, expected in self.known[source_key(path)][source_hash].items():
+                if self.isInterruptionRequested():
+                    return
+                try:
+                    if digest_file(audio, self.isInterruptionRequested) != expected:
+                        damaged.add(audio)
+                except OSError:
+                    damaged.add(audio)
+            self.results[path] = (signature, source_hash, damaged)
+
+
 class StemExport(QThread):
     def __init__(self, destination, sources, protected, parent):
         super().__init__(parent)
@@ -105,9 +238,9 @@ class StemExport(QThread):
             target = self.destination.resolve()
             cache = (DATA_ROOT / 'results' / 'stages').resolve()
             aliases = {target, self.destination.absolute()}
-            if target.is_relative_to(cache) or (self.destination.exists() and any(
-                Path(path).absolute() in aliases for path in self.protected
-            )):
+            if target.is_relative_to(cache) or any(
+                Path(path).absolute() in aliases or Path(path).resolve() == target for path in self.protected
+            ):
                 self.message = '请选择其他文件名，以保留原音频和分离结果。'
                 return
             export_wav(self.destination, self.sources, self.isInterruptionRequested)
@@ -115,19 +248,85 @@ class StemExport(QThread):
             self.message = '无法导出音轨，请检查音频和保存位置。'
 
 
+class CacheTask(QThread):
+    """Read and verify large audio files away from the playback thread."""
+    def __init__(self, root, references, confirmed, parent):
+        super().__init__(parent)
+        self.root = root
+        self.references = references
+        self.confirmed = confirmed
+        self.cancelled = False
+        self.plan = None
+        self.removed = 0
+        self.in_use = False
+
+    def run(self):
+        from vocalpitchlab.analysis.cache_storage import clean_cache, scan_cache
+        from vocalpitchlab.analysis.analysis_cache import analysis_active
+        try:
+            if self.confirmed:
+                self.removed = clean_cache(self.root, self.references, self.confirmed, self.isInterruptionRequested)
+            if not self.isInterruptionRequested():
+                self.plan = scan_cache(self.root, self.references, self.isInterruptionRequested)
+                self.in_use = analysis_active(self.root)
+        except (OSError, ValueError, RuntimeError):
+            # An unreadable library means we cannot prove that the cache is unused.
+            self.plan = None
+
+
 class Controller(QObject):
     changed=Signal();frameChanged=Signal();contentChanged=Signal();libraryChanged=Signal()
     languageChanged=Signal(str);localizedContentChanged=Signal()
-    def __init__(self,folder=None,bootstrap=True,worker=None):
+    libraryViewChanged=Signal()
+    previewChanged = Signal()
+    cacheChanged = Signal()
+
+    def __init__(self,folder=None,bootstrap=True,worker=None,*,preview_of=None):
         super().__init__();self.changed.connect(self.frameChanged.emit);self.folder=Path(folder or DATA_ROOT/'library');self.folder.mkdir(parents=True,exist_ok=True);self.path=self.folder/'index.json'
         self.view_folder=self.folder/'views';self.view_folder.mkdir(exist_ok=True);self.views={}
-        if self.path.exists():self.data=json.loads(self.path.read_text(encoding='utf-8'))
+        self.preview_owner = preview_of
+        self._preview = self.preview_job = self.resume_song_id = None
+        self.early_vocals = self.ready_curve = None
+        self.job_stem_options = None
+        self.save_pending = False
+        self.save_retry = QTimer(self, singleShot=True, interval=1500)
+        self.save_retry.timeout.connect(self.retrySave)
+        self.backup = self.folder / 'index.backup.json'
+        self.damaged_index = False
+        recovery = ''
+        if preview_of is not None:
+            self.setParent(preview_of)
+            self.data = dict(songs=[], settings=preview_of.settings.copy())
+        elif self.path.exists() or self.backup.exists():
+            try:
+                self.data = read_library(self.path)
+            except (FileNotFoundError, ValueError):
+                self.damaged_index = self.path.exists()
+                try:
+                    self.data = read_library(self.backup)
+                    recovery = '已从备份恢复曲库。'
+                except (OSError, ValueError):
+                    self.data = {'songs': []}
+                    recovery = '曲库索引损坏，已保留原文件。请重新导入歌曲。'
         else:
             choices=sorted((DATA_ROOT/'results').glob('rmvpe-*/index.json')) if bootstrap else []
-            self.data=json.loads(choices[-1].read_text(encoding='utf-8')) if choices else {'songs':[]}
+            self.data = {'songs': []}
+            for index in reversed(choices):
+                try:
+                    self.data = read_library(index)
+                    break
+                except (OSError, ValueError):
+                    continue
         self.data.setdefault('jobs',[])
         self.settings=dict(theme='system',hoverNotes=True,liveNotes=True,liveCurve=True,blocks=True,curve=True,volume=.65,pianoVolume=.65,pitchModel='tracked',noteMode='game',vocalSeparation=True,separationModel='mel_bs',compatiblePlayback=False,reduceLoad=False)
-        self.settings.update(self.data.get('settings',{}));self.trash=[]
+        self.settings.update(librarySort='import', libraryDescending=True)
+        self.settings.update(self.data.get('settings',{}))
+        self.library_terms = []
+        self.library_tags = {}
+        self.tag_reader = None
+        self.libraryChanged.connect(self.libraryViewChanged.emit)
+        self.libraryChanged.connect(self.read_library_tags)
+        self.trash = []
         if self.settings.get('language') not in LANGUAGES:
             self.settings['language'] = LANGUAGES[0]
         self.contentChanged.connect(self.localizedContentChanged.emit)
@@ -142,6 +341,20 @@ class Controller(QObject):
         for job in self.data['jobs']:
             if job['state'] in ['running','queued']:job.update(state='interrupted',message='上次分析已中断，可重试')
         self.presentation_process=None;self.presentation_queue=[];self.presentation_active=None;self.closing=False
+        self.job_started = None
+        self.stage_progress = None
+        self.job_timer = QTimer(self, interval=1000)
+        self.job_timer.timeout.connect(self.changed.emit)
+        self.cache_task = self.cache_plan = None
+        self.cache_rescan = False
+        self.cache_blocked = self.cache_error = False
+        self.external_analysis = False
+        self.cache_message = ''
+        self.cache_removed = 0
+        self.changed.connect(self.update_cache_access)
+        self.languageChanged.connect(lambda _: self.cacheChanged.emit())
+        self.pending_imports = deque()
+        self.import_hashes = None
         self.stem_export = None
         self.stem_options = (None, {})
         self.stem_export_request = None
@@ -151,6 +364,9 @@ class Controller(QObject):
         self.song=None;self.selected=-1;self.series={};self.loudness=(np.array([0.]),np.array([.5]));self.notes=[];self.compare=set();self.message='选择或拖入歌曲，开始分析。'
         self.message_values = {}
         self.feedback_id = 0
+        self.completed_song_id = None
+        self.volume_save = QTimer(self, singleShot=True, interval=400)
+        self.volume_save.timeout.connect(self.save)
         self.t=0.;self.span=20.;self.low=48.;self.high=72.;self.auto=False;self.show_curve=True;self.show_blocks=True
         self.source='vocals';self.window_index=0;self.loop=False;self.pending=None;self.resume=False;self.changing=False;self.revision=0;self.buffer_seek=None
         self.loop_a=0.;self.loop_b=10.;self.loop_initialized=False;self.muted=False
@@ -168,19 +384,55 @@ class Controller(QObject):
         self.player.errorOccurred.connect(lambda *args:self.feedback('音频无法播放，请检查结果文件是否仍在原位置。'))
         self.presentation_visible=True
         self.timer=QTimer(self);self.timer.setTimerType(Qt.TimerType.PreciseTimer);self.timer.setInterval(16);self.timer.timeout.connect(self.tick)
-        self.memory_timer=QTimer(self);self.memory_timer.setInterval(3000);self.memory_timer.timeout.connect(self.persist_view);self.memory_timer.start()
-        QGuiApplication.styleHints().colorSchemeChanged.connect(lambda _:self.changed.emit())
+        self.memory_timer=QTimer(self);self.memory_timer.setInterval(3000);self.memory_timer.timeout.connect(self.persist_view)
+        if preview_of is None:
+            self.memory_timer.start()
+            QGuiApplication.styleHints().colorSchemeChanged.connect(lambda _:self.changed.emit())
         if self.data['songs']:self.selectSong(min(self.data.get('last_song',0),len(self.data['songs'])-1))
         self.save()
+        if recovery:
+            self.feedback(recovery)
+
+    @Slot()
+    def retrySave(self):
+        if self.save_pending and not self.closing:
+            self.save()
 
     def save(self):
-        self.data['settings']=self.settings;write_json(self.path,self.data)
+        if self.preview_owner is not None:
+            return
+        self.volume_save.stop()
+        self.data['settings'] = self.settings
+        was_pending = self.save_pending
+        try:
+            if self.damaged_index:
+                shutil.copyfile(self.path, self.folder / f'index.damaged-{uuid.uuid4().hex}.json')
+                self.damaged_index = False
+            write_json(self.path, self.data, indent=None)
+        except OSError:
+            self.save_pending = True
+            if not self.closing and not self.save_retry.isActive():
+                self.save_retry.start()
+        else:
+            self.save_pending = False
+            self.save_retry.stop()
+            if was_pending and not self.closing:
+                QTimer.singleShot(0, self.start_next)
+        if was_pending != self.save_pending:
+            self.changed.emit()
         # Do not rebuild song delegates on selection, playback or job updates.
         signature=tuple((s['song_id'],s['name'],s['duration']) for s in self.data['songs'])
+        if not self.save_pending and (was_pending or self.closing or signature != getattr(self, 'library_signature', None)):
+            try:
+                temporary = self.backup.with_suffix('.tmp')
+                shutil.copyfile(self.path, temporary)
+                temporary.replace(self.backup)
+            except OSError as error:
+                print(f'Library backup failed: {error}', file=sys.stderr)
         if signature!=getattr(self,'library_signature',None):
             self.library_signature=signature;self.libraryChanged.emit()
     def remember_view(self):
-        if self.song:
+        if self.song and self.preview_owner is None:
             view=dict(position=self.t,span=self.span,low=self.low,high=self.high,source=self.source,detailSpan=getattr(self,'detail_span',20.))
             if view!=self.song_view(self.song):self.save_view(self.song,view)
 
@@ -188,7 +440,7 @@ class Controller(QObject):
         key=song['song_id']
         if key not in self.views:
             path=self.view_path(key)
-            self.views[key]=json.loads(path.read_text(encoding='utf-8')) if path.is_file() else song.get('view',{})
+            self.views[key] = read_view(path, song)
         return self.views[key]
 
     def view_path(self,key):
@@ -196,14 +448,117 @@ class Controller(QObject):
 
     def save_view(self,song,view):
         key=song['song_id']
-        write_json(self.view_path(key),view)
+        try:
+            write_json(self.view_path(key), view)
+        except OSError as error:
+            print(f'Could not save playback position: {error}', file=sys.stderr)
+            return
         self.views[key]=view
         song.pop('view',None)
 
     def persist_view(self):
         self.remember_view()
+    def cache_in_use(self):
+        return bool(self.external_analysis or self.save_pending or self.process or self.active or self.pending_imports or self.import_hashes
+                    or self.stem_export or self.stem_export_request or self._preview
+                    or self.presentation_process or self.presentation_queue or self.queued_job())
+
+    def update_cache_access(self):
+        if self.cache_plan:
+            blocked = self.cache_in_use()
+            if self.cache_blocked != blocked:
+                self.cache_blocked = blocked
+                self.cacheChanged.emit()
+
+    @Property('QVariantMap', notify=cacheChanged)
+    def cacheInfo(self):
+        task, plan = self.cache_task, self.cache_plan
+        cleaning = bool(task and task.confirmed)
+        message = self.cache_message
+        if task:
+            message = '正在核对文件并清理缓存…' if cleaning else '正在扫描缓存…'
+        elif plan and self.cache_blocked:
+            message = '有任务正在使用缓存，请在任务结束后重新扫描。'
+        elif plan and not message and not plan.available:
+            message = '没有可清理的缓存。'
+        return dict(busy=bool(task), cleaning=cleaning, error=self.cache_error,
+                    canClean=bool(plan and plan.available and not task and not self.cache_blocked),
+                    total=plan.total if plan else 0, available=plan.available if plan else 0,
+                    count=plan.count if plan else 0, removed=self.cache_removed,
+                    groups=[dict(used=used, available=free) for used, free in (plan.usage if plan else [(0, 0)] * 3)],
+                    message=self.text(message))
+
+    @Slot()
+    def scanCache(self):
+        if self.closing:
+            return
+        if not self.cache_task:
+            self.run_cache_task(None)
+        elif self.cache_task.cancelled:
+            self.cache_rescan = True
+
+    @Slot()
+    def cleanCache(self):
+        if self.closing or self.cache_task or not self.cache_plan or not self.cache_plan.available:
+            return
+        if self.cache_in_use():
+            self.update_cache_access()
+            return
+        self.run_cache_task(self.cache_plan)
+
+    def run_cache_task(self, confirmed):
+        from copy import deepcopy
+        # Some live references, most notably Undo and preview, are never saved to index.json.
+        extra = deepcopy([self.data, self.trash, self.song, self.audio_song, self.early_vocals, self.ready_curve,
+                          self._preview.song if self._preview else None, self.stem_options[0],
+                          self.job_stem_options[1] if self.job_stem_options else None,
+                          self.stem_export_request[0] if self.stem_export_request else None])
+        self.cache_error = False
+        self.cache_message = ''
+        self.cache_removed = 0
+        self.cache_task = CacheTask(self.folder.parent, extra, confirmed, self)
+        self.cache_task.finished.connect(self.cache_finished)
+        self.cacheChanged.emit()
+        self.cache_task.start()
+
+    @Slot()
+    def cache_finished(self):
+        task, self.cache_task = self.cache_task, None
+        task.deleteLater()
+        if self.closing:
+            return
+        if self.cache_rescan:
+            self.cache_rescan = False
+            self.run_cache_task(None)
+            return
+        if task.cancelled:
+            self.cacheChanged.emit()
+            return
+        self.cache_plan = task.plan
+        self.external_analysis = task.in_use
+        self.cache_removed = task.removed
+        self.cache_blocked = self.cache_in_use()
+        self.cache_error = task.plan is None
+        if self.cache_error:
+            self.cache_message = '无法核对缓存或曲库，请检查文件后重新扫描。'
+        elif task.confirmed and task.removed < task.confirmed.available:
+            self.cache_message = '已跳过发生变化、被占用或无法删除的文件。'
+        self.cacheChanged.emit()
+        if task.confirmed:
+            self.start_next()
+            self.start_presentation()
+
+    @Slot()
+    def closeCache(self):
+        self.cache_rescan = False
+        self.cache_plan = None
+        if self.cache_task and not self.cache_task.confirmed:
+            self.cache_task.cancelled = True
+            self.cache_task.requestInterruption()
+
     def text(self,source):return localized(self.settings['language'],source)
-    def feedback(self, text, **values):
+    def feedback(self, text, *, completed_song_id=None, **values):
+        self.completed_song_id = completed_song_id
         self.message = text
         self.message_values = values
         self.feedback_id += 1
@@ -214,6 +569,15 @@ class Controller(QObject):
         if self.settings['vocalSeparation']:
             return mode
         return 'bs_only' if mode == 'mel_bs' else 'original'
+
+    @Slot(str)
+    def setAnalysisMode(self, mode):
+        if mode not in ('original', 'mel_roformer', 'mel_bs') or mode == self.default_separation:
+            return
+        self.settings.update(vocalSeparation=mode != 'original',
+                             separationModel='mel_bs' if mode == 'mel_bs' else 'mel_roformer')
+        self.save()
+        self.changed.emit()
 
     @property
     def active_separation(self):
@@ -227,10 +591,86 @@ class Controller(QObject):
 
     @Property('QVariantList',notify=libraryChanged)
     def songs(self):return [dict(index=i,name=s['name'].replace('+-+',' · '),duration=clock(s['duration'])) for i,s in enumerate(self.data['songs'])]
+    @Property('QVariantList', notify=libraryViewChanged)
+    def visibleSongs(self):
+        # The library's append order is the import order. Reanalysis changes the result date.
+        songs = self.data['songs']
+        rows = self.songs
+        if self.library_terms:
+            def matches(row):
+                path = songs[row['index']].get('audio', {}).get('original')
+                text = row['name'].casefold() + ' ' + self.library_tags.get(path, '')
+                return all(term in text for term in self.library_terms)
+            rows = [row for row in rows if matches(row)]
+        order = self.settings['librarySort']
+        descending = self.settings['libraryDescending']
+        if order == 'name':
+            collator = QCollator()
+            collator.setNumericMode(True)
+            collator.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+            by_name = cmp_to_key(lambda left, right: collator.compare(left['name'], right['name']))
+            rows.sort(key=by_name, reverse=descending)
+        elif order == 'duration':
+            rows.sort(key=lambda row: songs[row['index']]['duration'], reverse=descending)
+        elif descending:
+            rows.reverse()
+        return rows
+
+    @Slot(str)
+    def searchLibrary(self, query):
+        terms = query.casefold().split()
+        if self.library_terms != terms:
+            first_query = not self.library_terms
+            self.library_terms = terms
+            if first_query:
+                self.read_library_tags()
+            self.libraryViewChanged.emit()
+
+    def read_library_tags(self):
+        if not self.library_terms or self.tag_reader is not None:
+            return
+        paths = {song['audio']['original'] for song in self.data['songs'] if song.get('audio', {}).get('original')}
+        paths.difference_update(self.library_tags)
+        if paths:
+            self.tag_reader = LibraryTags(paths, self)
+            self.tag_reader.finished.connect(self.library_tags_ready)
+            self.tag_reader.start()
+
+    @Slot()
+    def library_tags_ready(self):
+        reader, self.tag_reader = self.tag_reader, None
+        reader.deleteLater()
+        if not self.closing:
+            self.library_tags.update(reader.tags)
+            if self.library_terms:
+                self.libraryViewChanged.emit()
+                # More recordings may have finished importing during this read.
+                self.read_library_tags()
+
+    @Slot(str, bool)
+    def sortLibrary(self, order, descending):
+        if order not in ('import', 'name', 'duration'):
+            return
+        if (order, descending) == (self.settings['librarySort'], self.settings['libraryDescending']):
+            return
+        self.settings.update(librarySort=order, libraryDescending=descending)
+        self.save()
+        self.libraryViewChanged.emit()
+        self.changed.emit()
+
     @Property('QVariantList',notify=localizedContentChanged)
     def jobs(self):
-        return [dict(id=j['id'], name=Path(j['source']).stem, state=j['state'], message=self.text(j.get('message','')),
-                     canExport=bool(j.get('stems'))) for j in self.data['jobs'] if j['state'] not in ['complete','retried']]
+        modes = {'original': '快速', 'mel_roformer': '标准', 'mel_bs': '精细', 'bs_only': '仅分离和声'}
+        rows = []
+        for job in self.data['jobs']:
+            if job['state'] in ('complete', 'retried'):
+                continue
+            path = Path(job['source'])
+            mode = '仅导出音轨' if job.get('stems_only') else modes.get(job.get('separation'), 'HTDemucs')
+            rows.append(dict(id=job['id'], name=path.stem, fileName=path.name, state=job['state'],
+                             mode=self.text(mode), message=self.text(job.get('message', '')),
+                             canRetry=self.can_retry(job), canExport=bool(self.job_stems(job))))
+        return rows
     @Property('QVariantList',notify=contentChanged)
     def noteRows(self):return self.notes
     @Property('QVariantList',notify=contentChanged)
@@ -257,15 +697,25 @@ class Controller(QObject):
             self.readout_pitch=pitch;self.readout_time=self.t
         elif self.series:pitch=self.readout_pitch
         return dict(position=self.t,time=clock(self.t),pitch=pitch,mainNote=active['note'] if active else '—')
+
     @Property('QVariantMap',notify=changed)
     def state(self):
         job=self.presented_job()
         playback=self.playback
         job_message = self.text(job.get('message','')) if job else ''
-        job_text = ''
-        if job:
-            job_text = ' · '.join(filter(None, (job_message,
-                compute_status(self.settings['language'], job.get('computeStatus','')))))
+        elapsed = elapsed_time(time.monotonic() - self.job_started) if self.job_started is not None else ''
+        segments = eta = ''
+        if self.stage_progress and self.stage_progress['segmentTotal']:
+            segments = self.text('{segmentDone} / {segmentTotal} 段').format(**self.stage_progress)
+            if self.stage_progress['segmentEta'] > 0:
+                eta = elapsed_time(self.stage_progress['segmentEta'])
+        status = job.get('computeStatus', '') if job else ''
+        device = job.get('hardware', {}).get('device') if job else None
+        device_label = {'cuda': 'GPU', 'cpu': 'CPU'}.get(device, '')
+        if status == '显存不足，部分阶段使用 CPU，分析较慢':
+            device_label = 'GPU + CPU'
+        job_text = ' · '.join(filter(None, (job_message, segments, compute_status(self.settings['language'], status))))
+        preview_job = self.preview_job
         message = self.text(self.message)
         if self.message_values:
             message = message.format(**self.message_values)
@@ -274,11 +724,16 @@ class Controller(QObject):
           playing=self.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState,autoRange=self.auto,span=self.span,low=self.low,high=self.high,
           blocks=self.show_blocks,curve=self.show_curve,source=self.source,loop=self.loop,windowIndex=self.window_index,count=len(self.notes),pitch=playback['pitch'],
           mainNote=playback['mainNote'],message=message,feedbackId=self.feedback_id,settings=self.settings,
+          canOpenResult=bool(self.completed_song_id),savePending=self.save_pending,
           availablePitchModels=[k for k,v in PITCH_MODES.items() if v in self.series],
           gameNotesAvailable=bool(getattr(self,'game_notes_available',False)),
           highQualityAvailable=self.high_quality_available,
           activeSeparation=self.active_separation,
-          canImportStems=self.default_separation!='original',
+          defaultSeparation=self.default_separation, canImportStems=self.default_separation!='original',
+          hasCurve=bool(self.series), hasFullVocals=bool(self.song and self.song.get('full_vocals')),
+          canPreview=bool(job and (self.job_stems(job) or (job is self.active and self.ready_curve))),
+          previewLabel=self.text(preview_job.get('message','')) if preview_job else '',
+          previewProgress=preview_job.get('progress',0) if preview_job else 0,
           exportingStem=self.stem_export is not None,
           harmonySeparated=self.active_separation in ('mel_bs', 'bs_only'),
           separationCached=bool(self.song and self.default_separation in self.song.get('analysis_versions',{})),
@@ -287,15 +742,16 @@ class Controller(QObject):
           activePitchModel=next((k for k,v in PITCH_MODES.items() if v==getattr(self,'primary',None)),self.settings['pitchModel']),
           dark=self.dark,
           volume=self.settings['volume'],muted=self.muted,loopA=self.loop_a,loopB=self.loop_b,loopAText=clock(self.loop_a),loopBText=clock(self.loop_b),canUndo=bool(self.trash),
+          jobElapsed=elapsed,jobStageEta=eta,jobSegments=segments,jobDevice=device_label,
           job=bool(job),jobName=Path(job['source']).name if job else '',jobText=job_text,jobProgress=job.get('progress',0) if job else 0,
           jobId=job['id'] if job else '',jobMessage=job_message,jobQueued=bool(job and job['state']=='queued'),
-          jobStemsReady=bool(job and job.get('stems')),jobStemsOnly=bool(job and job['state']=='stems_ready'),
-          running=bool(self.active),canRetry=bool(job and job['state'] in ['failed','cancelled','interrupted']))
+          jobStemsReady=bool(job and self.job_stems(job)),jobStemsOnly=bool(job and job['state']=='stems_ready'),
+          running=bool(self.active),canRetry=bool(job and self.can_retry(job)))
 
     def state_playing(self):return self.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState
     def apply_audio(self):
         self.output.setVolume(self.settings['volume']);self.vocal_output.setVolume(min(1,self.settings['volume']*self.vocal_boost))
-        self.output.setMuted(self.muted or self.source!='original');self.vocal_output.setMuted(self.muted or self.source!='vocals')
+        self.output.setMuted(self.muted or self.source!='original');self.vocal_output.setMuted(self.muted or self.source not in ('vocals','full'))
     def vocal_ready(self,status):
         if status==QMediaPlayer.MediaStatus.BufferedMedia and getattr(self,'vocal_buffer_pending',False):
             self.vocal_buffer_pending=False;song=self.audio_song
@@ -357,11 +813,19 @@ class Controller(QObject):
     def piano_highlight(self,midi):
         self.preview_note=midi;self.preview_until=float('inf') if self.piano_held else time.monotonic()+.85
         self.changed.emit()
-        if not self.piano_held:QTimer.singleShot(860,self.changed.emit)
+        if not self.piano_held:QTimer.singleShot(860,self,self.changed.emit)
 
     def eventFilter(self,obj,event):
+        if event.type() == QEvent.Type.MouseButtonPress and isinstance(obj, QQuickWindow):
+            focus = obj.activeFocusItem()
+            if focus and focus.objectName() == 'songSearch' and not focus.contains(focus.mapFromScene(event.position())):
+                focus.setFocus(False)
         if event.type() in [QEvent.Type.ShortcutOverride,QEvent.Type.KeyPress,QEvent.Type.KeyRelease] and event.key()==Qt.Key.Key_Space:
-            if event.type()==QEvent.Type.KeyPress and not event.isAutoRepeat():self.togglePlay()
+            focus = QGuiApplication.focusObject()
+            if focus is not None and focus.objectName() == 'songSearch':
+                return False
+            if event.type()==QEvent.Type.KeyPress and not event.isAutoRepeat():
+                (self._preview or self).togglePlay()
             event.accept();return True
         return False
 
@@ -404,13 +868,22 @@ class Controller(QObject):
     def setVolume(self,value):
         self.settings['volume']=float(np.clip(value,0,1))
         if self.settings['volume']>0:self.muted=False
-        self.apply_audio();self.save();self.changed.emit()
+        self.apply_audio()
+        self.volume_save.start()
+        self.changed.emit()
     @Slot(float)
     def setPianoVolume(self,value):
         self.settings['pianoVolume']=float(np.clip(value,0,1))
         if self.settings['pianoVolume']==0:self.release_piano_preview()
         if self.piano:self.piano.set_volume(self.settings['pianoVolume'])
-        self.save();self.changed.emit()
+        self.volume_save.start()
+        self.changed.emit()
+
+    @Slot()
+    def flushVolume(self):
+        if self.volume_save.isActive():
+            self.save()
+
     @Slot()
     def toggleMute(self):self.muted=not self.muted;self.apply_audio();self.changed.emit()
     @Slot('QVariantList')
@@ -496,6 +969,8 @@ class Controller(QObject):
     @Slot(bool)
     def setPresentationVisible(self,visible):
         self.presentation_visible=visible;self.update_presentation_timer()
+        if self._preview is not None:
+            self._preview.setPresentationVisible(visible)
         if visible:
             if self.state_playing():self.tick()
             else:self.frameChanged.emit()
@@ -556,6 +1031,7 @@ class Controller(QObject):
         self.loop_a=0.;self.loop_b=min(10,song['duration']);self.loop_initialized=False;self.anchor_t=0.;self.clock_anchor.restart()
         self.data['last_song']=index;self.contentChanged.emit()
         self.message=''
+        self.completed_song_id = None
         view=self.song_view(song)
         self.span=float(np.clip(view.get('span',20),0,300));self.t=float(np.clip(view.get('position',0),0,song['duration']))
         self.detail_span=self.clamp_span(view.get('detailSpan',self.span or 20))
@@ -590,6 +1066,7 @@ class Controller(QObject):
         self.start_presentation()
 
     def start_presentation(self):
+        if self.cache_task and self.cache_task.confirmed:return
         if self.closing or self.presentation_process or not self.presentation_queue:return
         token,song=self.presentation_queue.pop(0);self.presentation_active=(token,song)
         folder=DATA_ROOT/'work'/'presentation-jobs';folder.mkdir(parents=True,exist_ok=True)
@@ -606,6 +1083,7 @@ class Controller(QObject):
     def presentation_finished(self,process,token,target,code):
         if self.presentation_process is not process:return
         self.presentation_process=None;self.presentation_active=None;process.deleteLater()
+        self.update_cache_access()
         if not self.closing and code==0:
             song=next((s for s in self.data['songs'] if
                        (s['song_id'],s['audio']['vocals'],s['curves'].get('rmvpe_tracked'))==token),None)
@@ -668,13 +1146,18 @@ class Controller(QObject):
     def pitchMove(self,delta):self.setPitchCenter((self.low+self.high)/2+delta)
     @Slot(float)
     def setPitchWidth(self,width):
-        center=float(np.clip((self.low+self.high)/2,4,123))
-        width=float(np.clip(width,8,min(60,2*center,2*(127-center))))
-        self.auto=False;self.low=center-width/2;self.high=center+width/2;self.changed.emit()
+        self.set_pitch_window((self.low+self.high)/2, width)
     @Slot(float)
     def setPitchCenter(self,center):
-        width=float(np.clip(self.high-self.low,8,60));center=float(np.clip(center,width/2,127-width/2))
-        self.auto=False;self.low=center-width/2;self.high=center+width/2;self.changed.emit()
+        self.set_pitch_window(center, self.high-self.low)
+
+    def set_pitch_window(self, center, width):
+        width = float(np.clip(width, 8, MAX_PITCH_SPAN))
+        center = float(np.clip(center, width/2, 127-width/2))
+        self.auto = False
+        self.low, self.high = center-width/2, center+width/2
+        self.changed.emit()
+
     def clamp_span(self,value):
         maximum=min(300.,self.song['duration']) if self.song else 300.
         return float(np.clip(value,min(3.,maximum),maximum))
@@ -695,10 +1178,26 @@ class Controller(QObject):
         pitches=values[mask]
         if len(pitches)<30:pitches=values[np.isfinite(values)&(values>=0)&(values<=127)]
         if not len(pitches):return
-        low,high=np.quantile(pitches,[.05,.95])
-        width=float(np.clip(np.ceil(high+2)-np.floor(low-2),12,60))
-        center=float(np.clip((np.floor(low-2)+np.ceil(high+2))/2,width/2,127-width/2))
-        self.auto=False;self.low=center-width/2;self.high=center+width/2;self.changed.emit()
+        self.fit_pitch_bounds(*np.quantile(pitches, [.05, .95]))
+
+    @Slot()
+    def fitFullPitchRange(self):
+        if not self.song:
+            return
+        # Short excursions and transcribed notes can lie outside the main vocal register.
+        pitches = [n['midi'] for n in self.notes if 0 <= n['midi'] <= 127]
+        if self.series:
+            values = self.series[self.primary][1]
+            curve = values[(values >= 0) & (values <= 127)]
+            if len(curve):
+                pitches.extend((curve.min(), curve.max()))
+        if pitches:
+            self.fit_pitch_bounds(min(pitches), max(pitches))
+
+    def fit_pitch_bounds(self, low, high):
+        bottom, top = math.floor(low)-2, math.ceil(high)+2
+        self.set_pitch_window((bottom+top)/2, max(12, top-bottom))
+
     @Slot()
     def toggleOverview(self):self.setSpan(getattr(self,'detail_span',20.) if self.span==0 else 0.)
     @Slot(str,int)
@@ -736,6 +1235,10 @@ class Controller(QObject):
         if self.state_playing() or self.loop_restart.isActive():
             self.clear_transport();self.player.pause()
         else:
+            if self.preview_owner is not None and self.preview_owner.state_playing():
+                owner = self.preview_owner
+                owner.resume_song_id = owner.song['song_id']
+                owner.togglePlay()
             if self.loop and not self.loop_a<=self.t<self.loop_b:self.seek(self.loop_a)
             self.presentation.reset(self.t,time.monotonic());self.player.play()
     @Slot(float)
@@ -761,7 +1264,16 @@ class Controller(QObject):
         if force or not playing:self.frameChanged.emit()
     @Slot(str)
     def setSource(self,source):
-        if source not in ['original','vocals']:return
+        if self.preview_owner is not None and source in ('vocals', 'full'):
+            if not self.song or self.active_separation == 'original':
+                return
+            path = self.song.get('full_vocals') if source == 'full' else self.song['audio']['vocals']
+            if not path:
+                return
+            if self.vocal_player.source() != QUrl.fromLocalFile(path):
+                self.swap_vocal_source(path)
+        elif source not in ('original', 'vocals'):
+            return
         self.load_audio(source)
         self.remember_view()
 
@@ -806,7 +1318,7 @@ class Controller(QObject):
             if self.resume:self.player.play()
         if status==QMediaPlayer.MediaStatus.BufferedMedia and self.buffer_seek is not None:
             pos=self.buffer_seek;self.buffer_seek=None;revision=self.revision
-            QTimer.singleShot(50,lambda:self.player.setPosition(pos) if revision==self.revision else None)
+            QTimer.singleShot(50,self,lambda:self.player.setPosition(pos) if revision==self.revision else None)
     @Slot(int)
     def selectWindow(self,index):self.window_index=index;self.changed.emit()
     @Slot()
@@ -843,19 +1355,130 @@ class Controller(QObject):
             self.feedback('没有可导出的分离音轨。')
         return tracks
 
+    def job_stems(self, job):
+        return job.get('stems') or (self.early_vocals if job is self.active else None)
+
+    @Property(QObject, notify=previewChanged)
+    def preview(self):
+        return self._preview
+
+    @Slot(str, result=bool)
+    def openPreview(self, key):
+        job = self.presented_job()
+        if not job or job['id'] != key or self._preview is not None:
+            return False
+        song = (self.ready_curve if job is self.active else None) or self.job_stems(job)
+        if not song:
+            return False
+        try:
+            result = load_song_result(song) if song.get('curves') else None
+            if result is None and not all(Path(path).is_file() for path in song['audio'].values()):
+                raise FileNotFoundError('Preview audio unavailable')
+        except RESULT_ERRORS:
+            self.feedback('这份结果的文件不完整，请选择其他歌曲或重新分析。')
+            return False
+        self.preview_job = job
+        self._preview = Controller(self.folder, bootstrap=False, preview_of=self)
+        self._preview.muted = self.muted
+        self._preview.presentation_visible = self.presentation_visible
+        self._preview.attach_preview(song, result)
+        self.previewChanged.emit()
+        self.changed.emit()
+        return True
+
+    def attach_preview(self, song, result=None):
+        # Keep the preview's clock and selected audio when later stages arrive.
+        if self.song is None:
+            self.song = dict(song, name=Path(self.preview_owner.preview_job['source']).name)
+            self.load_audio('vocals')
+        else:
+            # Pending audio callbacks use the song object to identify the current transport.
+            self.song.update(song, name=self.song['name'])
+            if self.source == 'vocals' and self.song.get('full_vocals') and self.vocal_player.source() == QUrl.fromLocalFile(self.song['full_vocals']):
+                self.source = 'full'
+        if result is not None:
+            initial_curve = not self.series
+            self.curve_paths, self.primary, self.series, self.notes = result
+            self.show_curve = True
+            self.readout_time = -1.
+            if initial_curve:
+                self.fitRange()
+            self.contentChanged.emit()
+        self.changed.emit()
+
+    @Slot()
+    def closePreview(self):
+        viewer = self._preview
+        if viewer is None:
+            return
+        self._preview = self.preview_job = None
+        self.previewChanged.emit()
+        viewer.shutdown()
+        viewer.deleteLater()
+        if not self.closing and self.song and self.resume_song_id == self.song['song_id'] and not self.state_playing():
+            self.togglePlay()
+        self.resume_song_id = None
+        self.changed.emit()
+
+    def publish_preview(self, kind, event):
+        job = self.active
+        expected = job['id'] if self.reusable_worker else None
+        if event['id'] != expected:
+            return
+        song = event['song' if kind == 'VPL_CURVE_READY' else 'stems']
+        mode = job.get('separation', 'htdemucs')
+        if kind == 'VPL_VOCALS_READY':
+            if mode != 'mel_bs' or song['algorithm']['separation'] != 'mel_roformer':
+                return
+            self.early_vocals = song
+        elif song['algorithm']['separation'] != mode:
+            return
+        elif kind == 'VPL_CURVE_READY':
+            if job.get('stems_only') or not song['curves'].get('rmvpe_tracked'):
+                return
+            if job.get('stems', {}).get('full_vocals'):
+                song['full_vocals'] = job['stems']['full_vocals']
+            self.ready_curve = song
+        else:
+            self.early_vocals = None
+            job['stems'] = song
+            self.save()
+        if self.preview_job is job:
+            try:
+                result = load_song_result(song) if kind == 'VPL_CURVE_READY' else None
+                self._preview.attach_preview(song, result)
+            except RESULT_ERRORS:
+                self.closePreview()
+                self.feedback('这份结果的文件不完整，请选择其他歌曲或重新分析。')
+        if kind != 'VPL_CURVE_READY':
+            self.localizedContentChanged.emit()
+        self.changed.emit()
+
     def ready_job(self, key):
         return next((job for job in self.data['jobs'] if job['id']==key and job.get('stems')), None)
 
+    def exportable_job_stems(self, key):
+        if self.active and self.active['id'] == key:
+            return self.job_stems(self.active)
+        job = self.ready_job(key)
+        return job['stems'] if job else None
+
     @Slot(str, result='QVariantList')
     def jobStemExportOptions(self, key):
-        job = self.ready_job(key)
-        return list(self.stem_tracks(job['stems'] if job else None))
+        song = self.exportable_job_stems(key)
+        tracks = self.stem_tracks(song)
+        # The job can reach the next stage while its export menu is open.
+        self.job_stem_options = (key, song, tracks)
+        return list(tracks)
 
     @Slot(str, str, result=QUrl)
     def prepareJobStemExport(self, key, track):
-        job = self.ready_job(key)
-        if job:
-            return self.prepare_stem_export(job['stems'], self.stem_tracks(job['stems']), track)
+        saved, self.job_stem_options = self.job_stem_options, None
+        if saved and saved[0] == key and track in saved[2]:
+            return self.prepare_stem_export(saved[1], saved[2], track)
+        song = self.exportable_job_stems(key)
+        if song:
+            return self.prepare_stem_export(song, self.stem_tracks(song), track)
         self.feedback('没有可导出的分离音轨。')
         return QUrl()
 
@@ -898,9 +1521,9 @@ class Controller(QObject):
                 protected.update(filter(None, (*audio.values(), result.get('source'), result.get('full_vocals'))))
                 if audio.get('vocals') and result.get('algorithm', {}).get('pipeline') == 'lead-default-v1':
                     protected.add(str(Path(audio['vocals']).with_name('all-vocals.wav')))
-        for job in self.data['jobs']:
-            if job['state'] in ('running', 'queued'):
-                protected.add(job['source'])
+        if self.early_vocals:
+            protected.update(self.early_vocals['audio'].values())
+        protected.update(job['source'] for job in self.data['jobs'] if job.get('source'))
         self.stem_export = StemExport(Path(url.toLocalFile()), sources, protected, self)
         self.stem_export.finished.connect(self.stem_export_finished)
         self.stem_export.start()
@@ -920,6 +1543,9 @@ class Controller(QObject):
         rows.append(dict(song=self.song['name'],seconds=self.t,audio=self.source,comment=text));write_json(p,rows);self.feedback('已保存此刻的试听备注。')
     @Slot(str)
     def importSaved(self,url):
+        if self.cache_task and self.cache_task.confirmed:
+            self.feedback('正在清理缓存，请稍后导入。')
+            return
         try:
             songs=json.loads(local_path(url).read_text(encoding='utf-8'))['songs']
             for s in songs:
@@ -941,22 +1567,89 @@ class Controller(QObject):
     @Slot('QVariantList')
     @Slot('QVariantList', bool)
     def enqueueBatch(self, urls, stems_only=False):
+        if self.cache_task and self.cache_task.confirmed:
+            self.feedback('正在清理缓存，请稍后导入。')
+            return
         if stems_only and self.default_separation == 'original':
             self.feedback('请先开启人声或和声分离。');return
+        paths = []
+        message = None
+        for url in urls:
+            try:
+                path = local_path(url).resolve()
+                if path.suffix.lower() not in FORMATS or not path.is_file():
+                    message = '请选择支持的音频或视频文件。'
+                    continue
+                paths.append(path)
+            except OSError:
+                message = '无法读取文件，请检查权限或文件是否仍存在。'
+        if not paths:
+            if message:self.feedback(message)
+            return
+        self.pending_imports.append((paths, stems_only, self.default_separation, message))
+        self.start_imports()
+
+    def start_imports(self, hashes=None):
+        # A running analysis can add another matching song while a large file is being checked.
+        if hashes is None:
+            hashes = {}
+        while self.pending_imports and self.import_hashes is None:
+            paths, stems_only, separation, _ = self.pending_imports[0]
+            known = defaultdict(lambda: defaultdict(dict))
+            requested = {source_key(path) for path in paths if path not in hashes}
+            existing = list(self.data['songs'])
+            if stems_only:
+                existing.extend(dict(j['stems'], source=j['source']) for j in self.data['jobs']
+                                if j['state']=='stems_ready' and j['separation']==separation and j.get('stems'))
+            for song in existing:
+                key = source_key(song.get('source'))
+                if key in requested and song.get('source_sha256'):
+                    tracks = known[key][song['source_sha256']]
+                    tracks.update((p, h) for p, h in audio_files(song) if h)
+            matches = [p for p in dict.fromkeys(paths) if p not in hashes and source_key(p) in known]
+            if matches:
+                self.import_hashes = ImportHashes(matches, hashes, known, self)
+                self.import_hashes.finished.connect(self.hashes_ready)
+                if not hashes:
+                    self.feedback('正在检查重复文件…')
+                self.import_hashes.start()
+                return
+            if self.message == '正在检查重复文件…':
+                self.feedback('')
+            self.add_imports(hashes)
+            hashes = {}
+
+    @Slot()
+    def hashes_ready(self):
+        worker, self.import_hashes = self.import_hashes, None
+        worker.deleteLater()
+        if not self.closing:
+            self.start_imports(worker.results)
+
+    def add_imports(self, hashes):
+        paths, stems_only, separation, message = self.pending_imports.popleft()
         songs, jobs = defaultdict(list), defaultdict(list)
         for song in self.data['songs']:
             if song.get('source'):songs[source_key(song['source'])].append(song)
         for job in self.data['jobs']:
             jobs[source_key(job['source'])].append(job)
-        added, message = [], None
-        for url in urls:
+        added = []
+        for path in paths:
             try:
-                path=local_path(url).resolve()
-                if path.suffix.lower() not in FORMATS or not path.is_file():
-                    message='请选择支持的音频或视频文件。';continue
-                signature=source_signature(path)
-                key=source_key(path)
-                new_job, result_message = self.import_job(path, signature, songs[key], jobs[key], stems_only=stems_only)
+                signature = source_signature(path)
+                source_hash = None
+                damaged = ()
+                if path in hashes:
+                    if hashes[path] is None:
+                        message = '无法读取文件，请检查权限或文件是否仍存在。'
+                        continue
+                    previous, source_hash, damaged = hashes[path]
+                    if previous != signature:
+                        message = '文件在检查期间发生变化，请重新导入。'
+                        continue
+                key = source_key(path)
+                new_job, result_message = self.import_job(path, signature, songs[key], jobs[key],
+                                                          source_hash, separation, stems_only=stems_only, damaged=damaged)
             except OSError:
                 message='无法读取文件，请检查权限或文件是否仍存在。';continue
             if new_job is None:
@@ -964,43 +1657,55 @@ class Controller(QObject):
             added.append(new_job);jobs[key].append(new_job)
         if added:
             self.data['jobs'].extend(added)
-            self.save();self.contentChanged.emit();self.start_next();self.changed.emit()
+            self.save();self.localizedContentChanged.emit();self.start_next();self.changed.emit()
         if message:self.feedback(message)
 
-    def import_job(self, path, signature, songs, jobs, *, stems_only=False):
+    def import_job(self, path, signature, songs, jobs, source_hash, separation, *, stems_only=False, damaged=()):
         pending=[j for j in jobs if j['state'] in ('queued','running')]
-        if any(j.get('signature') == signature and (stems_only or not j.get('stems_only')) for j in pending):
+        if any(pending_match(j, signature, separation, stems_only) for j in pending):
             return None, '这首歌已在分析队列中。'
         same_source = None
-        if any(s.get('source_sha256') for s in songs):
-            source_hash = digest_file(path)
+        if source_hash is not None:
             same_source = next((s for s in songs if s.get('source_sha256') == source_hash), None)
         if same_source is None:
             same_source = next((s for s in songs if not s.get('source_sha256') and s.get('source_signature') == signature), None)
         if same_source is None and len(songs)==1 and not songs[0].get('source_sha256'):
             previous = [j for j in jobs if j['state']=='complete' and not j.get('target_id')]
             if len(previous)==1 and previous[0].get('signature')==signature:same_source=songs[0]
-        job = dict(id=uuid.uuid4().hex, source=str(path), signature=signature, separation=self.default_separation,
+        job = dict(id=uuid.uuid4().hex, source=str(path), signature=signature, separation=separation,
                    state='queued', progress=0, message='等待分离音轨' if stems_only else '等待分析')
+        stale = []
         if stems_only:
             job['stems_only'] = True
-            if any(j['state']=='stems_ready' and j.get('signature')==signature and
-                   j['separation']==self.default_separation and j.get('stems') for j in jobs):
-                return None, '音轨已就绪，请在任务列表导出。'
+            for previous in jobs:
+                if previous['state'] != 'stems_ready' or previous['separation'] != separation:
+                    continue
+                stems = previous.get('stems', {})
+                digest = stems.get('source_sha256')
+                same_file = digest == source_hash if digest else previous.get('signature') == signature
+                if not same_file:
+                    continue
+                if stems and complete_stems(stems, damaged):
+                    return None, '音轨已就绪，请在任务列表导出。'
+                stale.append(previous)
         if same_source is not None:
             try:
+                if any(path in damaged for path, _ in audio_files(same_source)):
+                    raise ValueError('Damaged cached track')
                 load_song_result(same_source)
             except RESULT_ERRORS:
-                if stems_only:
-                    return job, None
-                target = same_source['song_id']
-                if any(j.get('target_id') == target for j in pending):
-                    return None, '这首歌已在分析队列中。'
-                job.update(target_id=target, recording=recording_request(same_source),
-                           separation=same_source.get('algorithm', {}).get('separation', 'htdemucs'), message='等待修复分析结果')
+                if not stems_only:
+                    target = same_source['song_id']
+                    if any(j.get('target_id') == target for j in pending):
+                        return None, '这首歌已在分析队列中。'
+                    job.update(target_id=target, recording=recording_request(same_source),
+                               separation=same_source.get('algorithm', {}).get('separation', 'htdemucs'), message='等待修复分析结果')
             else:
-                if not stems_only or same_source.get('algorithm',{}).get('separation')==self.default_separation:
+                if not stems_only or (same_source.get('algorithm',{}).get('separation')==separation
+                                      and complete_stems(same_source)):
                     return None, '这首歌已有分析结果，请在歌曲库中打开。'
+        for previous in stale:
+            previous['state'] = 'retried'
         return job, None
 
     @Slot(str)
@@ -1026,7 +1731,7 @@ class Controller(QObject):
             job.update(target_id=existing['song_id'], separation=existing.get('algorithm',{}).get('separation','htdemucs'),
                        message='等待修复分析结果')
         self.data['jobs'].append(job)
-        self.save();self.contentChanged.emit();self.start_next();self.changed.emit()
+        self.save();self.localizedContentChanged.emit();self.start_next();self.changed.emit()
 
     def install_analysis(self, song, target_id, result=None):
         index=next((i for i,s in enumerate(self.data['songs']) if s.get('song_id')==target_id),None)
@@ -1052,7 +1757,7 @@ class Controller(QObject):
             self.song=None
             self.select_song(index, result, keep_transport=keep_transport, resume=playing)
             self.loop,self.loop_a,self.loop_b,self.loop_initialized=loop_state
-        self.save();return True
+        return True
     @Slot()
     def applySeparation(self):
         self.apply_song_separation(self.default_separation)
@@ -1072,6 +1777,7 @@ class Controller(QObject):
         if cached and same_recording(self.song, cached) and prepared_original(recording_request(cached)):
             try:
                 self.install_analysis(cached,target)
+                self.save()
             except RESULT_ERRORS:
                 pass
             else:
@@ -1084,11 +1790,42 @@ class Controller(QObject):
         self.data['jobs'].append(dict(id=uuid.uuid4().hex,source=source,target_id=target,
             recording=recording_request(self.song),
             separation=mode,state='queued',progress=0,message='等待重新分析'))
-        self.save();self.contentChanged.emit();self.start_next();self.changed.emit()
+        self.save();self.localizedContentChanged.emit();self.start_next();self.changed.emit()
+    @Slot(str, int)
+    def moveQueued(self, key, step):
+        if step not in (-1, 1):
+            return
+        jobs = self.data['jobs']
+        # Only the queued slots define execution order. Other rows can include exports and failures.
+        slots = [i for i, job in enumerate(jobs) if job['state'] == 'queued']
+        for position, index in enumerate(slots):
+            if jobs[index]['id'] != key:
+                continue
+            destination = position + step
+            if 0 <= destination < len(slots):
+                other = slots[destination]
+                jobs[index], jobs[other] = jobs[other], jobs[index]
+                self.save()
+                self.localizedContentChanged.emit()
+                self.changed.emit()
+            return
+
     @Slot(str)
-    def cancelQueued(self,key):
-        job=next((j for j in self.data['jobs'] if j['id']==key and j['state']=='queued'),None)
-        if job:job.update(state='cancelled',message='已移出队列，可重试');self.save();self.contentChanged.emit();self.changed.emit()
+    def cancelQueued(self, key):
+        self.cancelQueuedJobs([key])
+
+    @Slot('QVariantList')
+    def cancelQueuedJobs(self, keys):
+        selected = set(keys)
+        # A selected job may already have started by the time the click reaches the controller.
+        waiting = [j for j in self.data['jobs'] if j['state'] == 'queued' and j['id'] in selected]
+        if not waiting:
+            return
+        for job in waiting:
+            job.update(state='cancelled', message='已移出队列，可重试')
+        self.save()
+        self.localizedContentChanged.emit()
+        self.changed.emit()
     @Slot(str)
     def removeJob(self,key):
         job=next((j for j in self.data['jobs'] if j['id']==key),None)
@@ -1097,19 +1834,24 @@ class Controller(QObject):
             job['remove_after_stop']=True;self.cancel();return
         self.data['jobs'].remove(job)
         if self.display_job is job:self.display_job=None
-        self.save();self.contentChanged.emit();self.changed.emit()
+        self.save();self.localizedContentChanged.emit();self.changed.emit()
     @Slot()
     def removeDisplayedJob(self):
         job=self.presented_job()
         if job:self.removeJob(job['id'])
     def start_next(self):
+        if self.save_pending:return
+        if self.cache_task and self.cache_task.confirmed:return
         if self.closing or self.active or (self.process and (not self.reusable_worker or self.worker_closing)):return
         job=self.queued_job()
         if not job:
             if self.process and self.reusable_worker and not self.worker_closing:
                 self.worker_closing=True;self.process.closeWriteChannel()
             return
-        self.active=job;self.display_job=job;job.update(state='running',message='准备分析');self.save();self.buffer=b''
+        # The queued job is already saved. Both queued and running jobs recover as interrupted.
+        self.active=job;self.display_job=job;job.update(state='running',message='准备分析');self.buffer=b''
+        self.job_started = time.monotonic()
+        self.job_timer.start()
         self.result_file=self.folder/(job['id']+'-result.json');self.log_file=self.folder/(job['id']+'.log')
         if self.process is None:
             p=QProcess(self);self.process=p;self.worker_closing=False
@@ -1127,9 +1869,10 @@ class Controller(QObject):
         if self.reusable_worker:
             request=dict(id=job['id'],source=job['source'],result_file=str(self.result_file),separation=job.get('separation','htdemucs'))
             if job.get('recording'):request['recording']=job['recording']
+            elif job.get('signature'):request['signature']=job['signature']
             if job.get('stems_only'):request['stems_only']=True
             self.process.write((json.dumps(request)+'\n').encode('utf-8'))
-        self.contentChanged.emit();self.changed.emit()
+        self.localizedContentChanged.emit();self.changed.emit()
 
     def worker_exited(self,process,code):
         if self.process is not process:return
@@ -1137,11 +1880,16 @@ class Controller(QObject):
         if self.active:self.finished(code)
         else:
             self.process=None;self.worker_closing=False;process.deleteLater();QTimer.singleShot(0,self.start_next)
+            self.update_cache_access()
 
     def read_progress(self):
         if not self.process:return
         output=bytes(self.process.readAllStandardOutput())
-        with self.log_file.open('ab') as f:f.write(output)
+        # The worker's completion event must survive a failed diagnostic write.
+        try:
+            with self.log_file.open('ab') as f:f.write(output)
+        except OSError as error:
+            print(f'Analysis log unavailable: {error}', file=sys.stderr)
         self.buffer+=output
         while b'\n' in self.buffer:
             line,self.buffer=self.buffer.split(b'\n',1)
@@ -1150,29 +1898,38 @@ class Controller(QObject):
                 try:
                     done=json.loads(line[13:])
                     if done.get('id')==self.active['id']:
-                        self.finished(int(done['code']),job_done=True,error_message=done.get('error'))
+                        self.finished(int(done['code']),job_done=True,error_message=done.get('error'),
+                                      reusable=done.get('reusable') is True)
                 except (ValueError,TypeError,KeyError):pass
             elif line.startswith('VPL_EVENT ') and self.active:
                 try:
                     event=json.loads(line[10:])
                     if 'notice' in event:
                         self.feedback(event['notice'],name=Path(self.active['source']).name)
-                    else:
-                        self.active.update(event)
+                    elif self.active['state'] == 'running':
+                        if 'segmentTotal' in event:
+                            self.stage_progress = event
+                            self.active['progress'] = event['progress']
+                        else:
+                            if 'message' in event:
+                                self.stage_progress = None
+                            self.active.update(event)
                         self.changed.emit()
                 except (ValueError,TypeError):pass
-            elif line.startswith('VPL_STEMS_READY ') and self.active and self.active['state']=='running':
+            elif line.startswith(('VPL_VOCALS_READY ', 'VPL_STEMS_READY ', 'VPL_CURVE_READY ')) and self.active and self.active['state']=='running':
+                kind, payload = line.split(' ', 1)
                 try:
-                    event=json.loads(line[16:]);stems=event['stems']
-                    expected=self.active['id'] if self.reusable_worker else None
-                    if event['id']==expected and stems['algorithm']['separation']==self.active.get('separation','htdemucs'):
-                        self.active['stems']=stems
-                        self.save();self.contentChanged.emit();self.changed.emit()
-                except (ValueError,TypeError,KeyError):pass
-    def finished(self,code,*args,job_done=False,error_message=None):
+                    self.publish_preview(kind, json.loads(payload))
+                except (ValueError, TypeError, KeyError):
+                    pass
+    def finished(self,code,*args,job_done=False,error_message=None,reusable=False):
         if not self.process or not self.active:return
         if not job_done:self.read_progress()
         if not self.active:return
+        self.job_timer.stop()
+        self.job_started = None
+        self.stage_progress = None
+        self.early_vocals = self.ready_curve = None
         p=self.process;job=self.active;self.active=None
         if not job_done:self.process=None
         if job['state']=='cancelled':job['message']='已取消，可重试'
@@ -1190,7 +1947,10 @@ class Controller(QObject):
         elif error_message:
             job.update(state='failed',message=error_message)
         else:
-            log=self.log_file.read_text(encoding='utf-8',errors='replace')[-12000:] if self.log_file.exists() else ''
+            try:
+                log = self.log_file.read_text(encoding='utf-8', errors='replace')[-12000:]
+            except OSError:
+                log = ''
             reason='音频读取或分析失败，可重新导入或重试'
             if 'RecordingChanged:' in log:reason='库内原录音无法恢复，请单独导入新录音。'
             elif 'out of memory' in log.lower():reason='显存或内存不足，关闭其他占用较大的程序后重试'
@@ -1198,12 +1958,14 @@ class Controller(QObject):
             elif 'No space left' in log or 'disk full' in log.lower():reason='磁盘空间不足，清理后重试'
             elif 'FileNotFoundError' in log:reason='音频或模型文件缺失，请检查后重试'
             job.update(state='failed',message=reason)
+        if job is self.preview_job and job['state'] not in ('complete', 'stems_ready'):
+            self.closePreview()
         if job.get('remove_after_stop'):
             self.data['jobs']=[j for j in self.data['jobs'] if j is not job]
             if self.display_job is job:self.display_job=None
-        self.save();self.contentChanged.emit();self.changed.emit()
+        self.save();self.localizedContentChanged.emit();self.changed.emit()
         if job_done:
-            if code!=0 or not any(j['state']=='queued' for j in self.data['jobs']):
+            if (code!=0 and not reusable) or not self.queued_job():
                 self.worker_closing=True;p.closeWriteChannel()
         else:
             self.worker_closing=False;p.deleteLater()
@@ -1218,10 +1980,28 @@ class Controller(QObject):
             if existing:
                 self.install_analysis(song,existing['song_id'],result)
             else:
-                song['song_id']=uuid.uuid4().hex;self.data['songs'].append(song);self.select_song(len(self.data['songs'])-1,result)
+                song['song_id'] = uuid.uuid4().hex
+                self.data['songs'].append(song)
+                if self.song is None:
+                    self.select_song(len(self.data['songs'])-1, result)
+                else:
+                    self.feedback('《{name}》已分析完成', name=song['name'], completed_song_id=song['song_id'])
             installed=True
+        if job is self.preview_job:
+            if installed:
+                self._preview.attach_preview(song, result)
+            else:
+                self.closePreview()
         job.pop('stems',None)
         job.update(state='complete',message='分析完成，已保存' if installed else '歌曲已移除，未恢复到歌曲库',progress=100)
+
+    @Slot()
+    def openCompletedSong(self):
+        for index, song in enumerate(self.data['songs']):
+            if song['song_id'] == self.completed_song_id:
+                self.selectSong(index)
+                return
+
     def stop_worker(self):
         if not self.process:return
         pid=int(self.process.processId())
@@ -1231,22 +2011,87 @@ class Controller(QObject):
         if self.process.state()!=QProcess.ProcessState.NotRunning:self.process.kill()
     @Slot()
     def cancel(self):
-        if self.active:self.active.update(state='cancelled',message='正在取消');self.save();self.contentChanged.emit();self.changed.emit();self.stop_worker()
+        if self.active:self.active.update(state='cancelled',message='正在取消');self.save();self.localizedContentChanged.emit();self.changed.emit();self.stop_worker()
     @Slot(str)
     def viewJob(self,key):
         if not self.active:self.display_job=next((j for j in self.data['jobs'] if j['id']==key),None);self.changed.emit()
+    def can_retry(self, job):
+        return job is not self.active and job['state'] in ('failed', 'cancelled', 'interrupted')
+
     @Slot()
     def retry(self):
-        job=self.display_job
-        if job and job['state'] in ['failed','cancelled','interrupted']:
-            if not job.get('recording') and not Path(job['source']).is_file():self.feedback('原音频已不存在，请重新导入。');return
-            replacement={k:v for k,v in job.items() if k not in ['id','state','message','progress','remove_after_stop','stems']}
-            replacement.update(id=uuid.uuid4().hex,state='queued',message='等待重试',progress=0)
-            job['state']='retried';self.data['jobs'].append(replacement);self.save();self.contentChanged.emit();self.start_next()
-            if not self.active:self.changed.emit()
+        if self.display_job:
+            self.retryJobs([self.display_job['id']])
+
+    @Slot('QVariantList')
+    def retryJobs(self, keys):
+        selected = set(keys)
+        jobs = self.data['jobs']
+        pending = [j for j in jobs if j['state'] in ('queued', 'running')]
+        targets = {j['target_id'] for j in pending if j.get('target_id')}
+        sources = defaultdict(list)
+        for job in pending:
+            sources[source_key(job['source'])].append(job)
+        added = []
+        message = None
+        for job in jobs:
+            if job['id'] not in selected or not self.can_retry(job):
+                continue
+            target = job.get('target_id')
+            if target and not any(s['song_id'] == target for s in self.data['songs']):
+                message = '歌曲已从曲库移除，无法重试。'
+                continue
+            source = source_key(job['source'])
+            signature = job.get('signature')
+            if not job.get('recording'):
+                path = Path(job['source'])
+                try:
+                    if not path.is_file():
+                        message = '原音频已不存在，请重新导入。'
+                        continue
+                    signature = source_signature(path)
+                except OSError:
+                    message = '无法读取文件，请检查权限或文件是否仍存在。'
+                    continue
+            if target in targets or (not target and any(
+                    pending_match(j, signature, job.get('separation'), job.get('stems_only'))
+                    for j in sources[source])):
+                message = '这首歌已在分析队列中。'
+                continue
+            replacement = {k: job[k] for k in ('source', 'target_id', 'recording', 'separation', 'stems_only') if k in job}
+            if signature is not None:
+                replacement['signature'] = signature
+            replacement.update(id=uuid.uuid4().hex, state='queued', message='等待重试', progress=0)
+            job['state'] = 'retried'
+            if self.display_job is job:
+                self.display_job = None
+            added.append(replacement)
+            sources[source].append(replacement)
+            if target:
+                targets.add(target)
+        if added:
+            jobs.extend(added)
+            self.save()
+            self.localizedContentChanged.emit()
+            self.start_next()
+            self.changed.emit()
+        if message:
+            self.feedback(message)
     @Slot()
     def shutdown(self):
         self.closing=True;self.presentation_queue.clear()
+        self.save_retry.stop()
+        if self.cache_task:
+            self.cache_task.requestInterruption()
+            self.cache_task.wait()
+        self.closePreview()
+        self.job_timer.stop()
+        if self.tag_reader is not None:
+            self.tag_reader.requestInterruption()
+            self.tag_reader.wait()
+        if self.import_hashes is not None:
+            self.import_hashes.requestInterruption()
+            self.import_hashes.wait()
         self.clear_transport()
         if self.stem_export:
             self.stem_export.requestInterruption()
@@ -1321,13 +2166,18 @@ class PitchView(QQuickPaintedItem):
         self.curve_cache.move_to_end(cache_key)
         return self.curve_cache[cache_key][2]
     def curve_pens(self,dark,overview):
-        key=(dark,overview)
+        b=self._controller
+        row=self.geometry_values()[3]/(b.high-b.low)
+        # Bound pen variants during zoom while keeping wide ranges legible.
+        scale=min(8,max(2,math.floor(row)))/8
+        key=(dark,overview,scale)
         if key not in self.pen_cache:
             pens=[]
             for i in range(64):
                 level=(i%16)/15;weight=.35+.65*(i//16)/3
                 color=QColor('#8bc4ff' if dark else '#175b9f');color.setAlphaF((.68+.30*level)*weight)
-                pen=QPen(color,(1.2+3.2*level)*(.72 if overview else 1)*(.65+.35*weight));pen.setCapStyle(Qt.PenCapStyle.RoundCap);pens.append(pen)
+                width=(1.2+3.2*level)*(.72 if overview else 1)*(.65+.35*weight)
+                pen=QPen(color,max(.55,width*scale));pen.setCapStyle(Qt.PenCapStyle.RoundCap);pens.append(pen)
             self.pen_cache[key]=pens
         return self.pen_cache[key]
     def draw_curve(self,p,times,values,x,y,dark):
@@ -1392,6 +2242,9 @@ class PitchView(QQuickPaintedItem):
         for pen,lines in zip(self.curve_pens(dark,span>=40),buckets):
             if lines:p.setPen(pen);p.drawLines(lines)
         p.restore()
+    def block_height(self,h):
+        b=self._controller
+        return max(1,min(20,h*.64/(b.high-b.low)))
     def draw_block(self,p,rect,dark,selected=False):
         fill=QLinearGradient(rect.topLeft(),rect.bottomLeft())
         fill.setColorAt(0,QColor(('#485d73' if selected else '#354455') if dark else ('#d2e4f5' if selected else '#e3ecf5')))
@@ -1407,8 +2260,8 @@ class PitchView(QQuickPaintedItem):
         layer=QImage(math.ceil(width*dpr),math.ceil((h+2)*dpr),QImage.Format.Format_ARGB32_Premultiplied);layer.setDevicePixelRatio(dpr);layer.fill(0)
         painter=QPainter(layer);painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if b.show_blocks:
+            nh=self.block_height(h)
             for n in b.notes:
-                nh=max(3,min(20,h*.64/(b.high-b.low)))
                 self.draw_block(painter,QRectF(n['start']/span*w,(b.high-n['midi'])/(b.high-b.low)*h-nh/2,max(1.5,n['duration']/span*w),nh),dark)
         if b.show_curve:
             times,values=self.curve_samples(b.primary,span,w)
@@ -1435,27 +2288,18 @@ class PitchView(QQuickPaintedItem):
         if not b or not b.song:return
         if self.layers.active:
             self.layers.paint_background(p);return
-        state=b.playback;dark=b.dark;fg='#e0e7f4' if dark else '#344761';muted='#9eaec5' if dark else '#72809a';grid='#2b2e34' if dark else '#edf0f3';band='#23262c' if dark else '#f7f8fa';bg='#202226' if dark else '#ffffff'
+        state=b.playback;dark=b.dark;fg='#e0e7f4' if dark else '#344761';muted='#9eaec5' if dark else '#72809a';grid='#2b2e34' if dark else '#edf0f3';bg='#202226' if dark else '#ffffff'
         x0,y0,w,h=self.geometry_values();left,right=b.x_range();span=min(b.span or b.song['duration'],b.song['duration'])
         x=lambda t:x0+(t-left)/span*w;y=lambda m:y0+(b.high-m)/(b.high-b.low)*h
-        p.fillRect(self.boundingRect(),QColor(bg));p.setFont(QFont('Microsoft YaHei',9))
+        p.fillRect(self.boundingRect(),QColor(bg))
         context=self.interaction_context(left,right,x,y,x0,y0,w,h)
         visible=context['visible'];active=context['active'];hovered=context['hovered'];key_pitch=context['key_pitch'];key_notes=context['key_notes'];highlighted_pitch=context['highlighted_pitch']
+        p.setFont(QFont('Microsoft YaHei',9))
         p.save();p.setClipRect(QRectF(0,y0,self.width(),h))
-        for midi in range(math.floor(b.low),math.ceil(b.high)+1):
-            row=QRectF(x0,y(midi+.5),w,h/(b.high-b.low))
-            if midi%12 in [1,3,6,8,10]:p.fillRect(row,QColor(band))
-            if key_notes and midi==key_pitch:
-                tint=QColor('#6badff' if dark else '#0071e3');tint.setAlpha(24 if dark else 16)
-                p.fillRect(row,tint)
-            p.setPen(QPen(QColor(grid),.5));p.drawLine(QPointF(x0,y(midi)),QPointF(x0+w,y(midi)))
-            key_color=('#29364c' if dark else '#eaf0f8') if midi%12 in [1,3,6,8,10] else bg
-            p.fillRect(QRectF(3,y(midi+.5)+.5,55,h/(b.high-b.low)-1),QColor(key_color))
-            selected=(midi==highlighted_pitch) or (b.preview_note==midi and time.monotonic()<b.preview_until)
-            if selected:p.fillRect(QRectF(3,y(midi+.5),55,h/(b.high-b.low)),QColor('#3c6795' if dark else '#d0e5ff'))
-            step=max(1,math.ceil((b.high-b.low)*13/h))
-            if (midi%step==0 or selected) and y0+8<=y(midi)<=y0+h-8:
-                p.setPen(QColor('#91c6ff' if dark else '#0069d2') if selected else QColor(muted));p.drawText(QRectF(3,y(midi)-9,50,18),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,note(midi))
+        self.layers.paint_grid(p,x0,w,h,y,key_pitch if key_notes else None)
+        pitches=[highlighted_pitch]
+        if b.preview_note is not None and time.monotonic()<b.preview_until:pitches.append(b.preview_note)
+        self.layers.paint_keyboard(p,y0,h,pitches)
         # A fixed grid anchored to recording time, no variable edge labels.
         raw=span/8;spacing=10**math.floor(math.log10(max(raw,.001)))
         spacing*=next(v for v in [1,2,5,10] if v*spacing>=raw)
@@ -1467,6 +2311,7 @@ class PitchView(QQuickPaintedItem):
         dpr=self.window().devicePixelRatio() if self.window() else 1.
         layer_width=math.ceil(b.song['duration']/span*w)+2
         cached_layer=span>=40 and layer_width<16000 and math.ceil(layer_width*dpr)*math.ceil((h+2)*dpr)*4<=32*1024**2
+        nh=self.block_height(h)
         if cached_layer:
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,True)
             p.drawImage(QPointF(x0-left/span*w,y0),self.long_curve_layer(span,w,h,color))
@@ -1474,7 +2319,6 @@ class PitchView(QQuickPaintedItem):
                 selected_path=QPainterPath()
                 for n in visible:
                     if n is hovered or n is active or n['midi']==key_pitch:
-                        nh=max(3,min(20,h*.64/(b.high-b.low)))
                         rect=QRectF(x(n['start']),y(n['midi'])-nh/2,max(1.5,x(n['end'])-x(n['start'])),nh)
                         self.draw_block(p,rect,dark,True);selected_path.addRect(rect)
                 if b.show_curve and not selected_path.isEmpty():
@@ -1484,7 +2328,6 @@ class PitchView(QQuickPaintedItem):
         else:
             if b.show_blocks:
                 for n in visible:
-                    nh=max(3,min(20,h*.64/(b.high-b.low)))
                     rect=QRectF(x(n['start']),y(n['midi'])-nh/2,max(1.5,x(n['end'])-x(n['start'])),nh)
                     self.draw_block(p,rect,dark,n is hovered or n is active or n['midi']==key_pitch)
             if b.show_curve:

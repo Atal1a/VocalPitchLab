@@ -137,7 +137,7 @@ class PlotLayers:
             p.translate(self.BLEED-index*self.TILE,-self.y0-top)
             path = QPainterPath()
             if b.show_blocks:
-                nh = max(3,min(20,self.h*.64/(b.high-b.low)))
+                nh = self.owner.block_height(self.h)
                 for n in notes:
                     rect = QRectF(n['start']*self.scale,self.y(n['midi'])-nh/2,max(1.5,(n['end']-n['start'])*self.scale),nh)
                     self.owner.draw_block(p,rect,b.dark,selected is not None)
@@ -157,33 +157,62 @@ class PlotLayers:
         b = self.owner._controller
         p.fillRect(self.owner.boundingRect(),QColor('#202226' if b.dark else '#ffffff'))
         p.save();p.setClipRect(QRectF(self.x0,self.y0,self.w,self.h))
-        for midi in range(math.floor(b.low),math.ceil(b.high)+1):
-            row = QRectF(self.x0,self.y(midi+.5),self.w,self.h/(b.high-b.low))
-            if midi%12 in [1,3,6,8,10]:
-                p.fillRect(row,QColor('#23262c' if b.dark else '#f7f8fa'))
-            if self.row_tint == midi:
-                tint = QColor('#6badff' if b.dark else '#0071e3');tint.setAlpha(24 if b.dark else 16);p.fillRect(row,tint)
-            p.setPen(QPen(QColor('#2b2e34' if b.dark else '#edf0f3'),.5))
-            p.drawLine(QPointF(self.x0,self.y(midi)),QPointF(self.x0+self.w,self.y(midi)))
+        self.paint_grid(p,self.x0,self.w,self.h,self.y,self.row_tint)
         p.restore()
 
-    def _keyboard(self, pitches):
+    @staticmethod
+    def label_step(row):
+        # Align the scale with C at every octave, even in the short preview.
+        for step in (1,2,3,4,6):
+            if step*row >= 13:
+                return step
+        return 12*math.ceil(13/(12*row))
+
+    def paint_grid(self, p, x0, w, h, y, row_tint):
         b = self.owner._controller
-        def draw(p):
-            p.setFont(QFont('Microsoft YaHei',9))
-            bg = '#202226' if b.dark else '#ffffff'
-            for midi in range(math.floor(b.low),math.ceil(b.high)+1):
-                row = QRectF(3,self.y(midi+.5)-self.y0+.5,55,self.h/(b.high-b.low)-1)
-                color = ('#29364c' if b.dark else '#eaf0f8') if midi%12 in [1,3,6,8,10] else bg
-                p.fillRect(row,QColor(color))
-                selected = midi in pitches
-                if selected:
-                    p.fillRect(QRectF(3,self.y(midi+.5)-self.y0,55,self.h/(b.high-b.low)),QColor('#3c6795' if b.dark else '#d0e5ff'))
-                step = max(1,math.ceil((b.high-b.low)*13/self.h))
-                if (midi%step==0 or selected) and self.y0+8 <= self.y(midi) <= self.y0+self.h-8:
-                    p.setPen(QColor(('#91c6ff' if b.dark else '#0069d2') if selected else ('#9eaec5' if b.dark else '#72809a')))
-                    p.drawText(QRectF(3,self.y(midi)-self.y0-9,50,18),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,self.note_label(midi))
-        return self._image(58,self.h,draw)
+        height = h/(b.high-b.low)
+        step = self.label_step(height) if height < 8 else 1
+        grid = QPen(QColor('#2b2e34' if b.dark else '#edf0f3'),.5)
+        octave = QPen(QColor('#39404a' if b.dark else '#e1e7ee'),.8)
+        for midi in range(math.floor(b.low),math.ceil(b.high)+1):
+            row = QRectF(x0,y(midi+.5),w,height)
+            if step == 1 and midi%12 in [1,3,6,8,10]:
+                p.fillRect(row,QColor('#23262c' if b.dark else '#f7f8fa'))
+            if row_tint == midi:
+                tint = QColor('#6badff' if b.dark else '#0071e3');tint.setAlpha(24 if b.dark else 16);p.fillRect(row,tint)
+            if midi%step == 0:
+                p.setPen(octave if step > 1 and midi%12 == 0 else grid)
+                p.drawLine(QPointF(x0,y(midi)),QPointF(x0+w,y(midi)))
+
+    def paint_keyboard(self, p, top, h, pitches):
+        b = self.owner._controller
+        p.setFont(QFont('Microsoft YaHei',9))
+        height = h/(b.high-b.low)
+        step = self.label_step(height)
+        y = lambda m: top+(b.high-m)*height
+        bg = '#202226' if b.dark else '#ffffff'
+        keys = range(math.floor(b.low),math.ceil(b.high)+1)
+        for midi in keys:
+            row = QRectF(3,y(midi+.5)+.5,55,max(0,height-1))
+            color = ('#29364c' if b.dark else '#eaf0f8') if midi%12 in [1,3,6,8,10] else bg
+            p.fillRect(row,QColor(color))
+            if midi in pitches:
+                p.fillRect(QRectF(3,y(midi+.5),55,height),QColor('#3c6795' if b.dark else '#d0e5ff'))
+        # Draw the text above the keys, reserving space for hovered and played notes.
+        labels = []
+        for midi in pitches:
+            if midi is not None and top+8 <= y(midi) <= top+h-8 and all(abs(midi-m) >= step for m in labels):
+                labels.append(midi)
+        for midi in keys:
+            selected = midi in labels
+            if not selected and (midi%step or any(abs(midi-m) < step for m in labels)):
+                continue
+            if top+8 <= y(midi) <= top+h-8:
+                p.setPen(QColor(('#91c6ff' if b.dark else '#0069d2') if selected else ('#9eaec5' if b.dark else '#72809a')))
+                p.drawText(QRectF(3,y(midi)-9,50,18),Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,self.note_label(midi))
+
+    def _keyboard(self, pitches):
+        return self._image(58,self.h,lambda p:self.paint_keyboard(p,0,self.h,pitches))
 
     def _readout(self, labels):
         b = self.owner._controller;box_w = 116*len(labels)
@@ -256,7 +285,7 @@ class PlotLayers:
             if not chosen:
                 if previous:self.retire(self.highlights.pop(index)[-1])
                 continue
-            nh = max(3,min(20,self.h*.64/(b.high-b.low)))
+            nh = self.owner.block_height(self.h)
             top = max(0,math.floor(min(self.y(n['midi'])-self.y0-nh/2-2 for n in chosen)))
             bottom = min(self.h,math.ceil(max(self.y(n['midi'])-self.y0+nh/2+2 for n in chosen)))
             if bottom <= top:continue

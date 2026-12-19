@@ -2,6 +2,15 @@
 
 [简体中文](CHANGELOG.md)
 
+## 1.4.0
+
+- Import MP4, MOV and M4V alongside audio files.
+- Choose Quick, Standard or Detailed at import. Listen to available stems and inspect the pitch curve while analysis continues.
+- Detect more low and high notes and fit the full pitch range on screen.
+- Search and sort the library, reorder the queue, retry jobs in batches and manage cache space.
+- Volume controls and duplicate checks are more responsive. Background results no longer interrupt playback or loops.
+- Added library backups and save retries. Fixed reimport after cache damage and protected original recordings during export.
+
 ## 1.3.0
 
 - Export tracks as soon as separation finishes, or choose **Tracks only** and run full analysis later.

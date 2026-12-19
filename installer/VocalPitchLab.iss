@@ -2,7 +2,7 @@
   #error StageDir must point to a prepared application directory
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.4.0"
 #endif
 #ifdef CpuPackage
   #define RuntimeVariant "cpu"

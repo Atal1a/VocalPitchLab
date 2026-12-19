@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DIRECTORY = ROOT / 'dist/VocalPitchLab-1.3.0'
+DEFAULT_DIRECTORY = ROOT / 'dist/VocalPitchLab-1.4.0'
 SETUP = re.compile(r'VocalPitchLab-(\d+\.\d+\.\d+)-windows-x64(-cpu-offline|-offline)?-setup\.exe')
 
 
@@ -33,7 +33,7 @@ def prepare(directory):
         raise SystemExit('Expected compiled installers for one release version')
     version = versions.pop()
     prefix = f'VocalPitchLab-{version}-windows-x64'
-    update_name = re.compile(re.escape(prefix) + r'-update-from-(\d+\.\d+\.\d+)\.exe')
+    update_name = re.compile(re.escape(prefix) + r'(-cpu)?-update-from-(\d+\.\d+\.\d+)\.exe')
     lines = [f'VocalPitchLab {version} · Windows x64', '', '首次安装或修复', '']
     assets = []
 
@@ -57,7 +57,8 @@ def prepare(directory):
     for update, match in updates:
         parts = volumes(attachments, update)
         assets.extend([update, *parts])
-        lines.extend(('', f'从 {match[1]} 升级', '', f'- {update.name}'))
+        edition = 'CPU' if match[1] else 'NVIDIA'
+        lines.extend(('', f'从 {match[2]} 升级到 {version} · {edition} 版', '', f'- {update.name}'))
         lines.extend(f'- {part.name}' for part in parts)
         if parts:
             lines.append('把更新程序和配套分卷放在同一文件夹。')

@@ -12,7 +12,7 @@ from privacy_check import ignore_private_files, inspect
 from gpu_runtime import validate_runtime_dependencies
 
 ROOT = Path(__file__).resolve().parents[1]
-STAGE = ROOT / 'build/delivery-1.2.0'
+STAGE = ROOT / 'build/delivery-1.4.0'
 CLEAN = ROOT / 'work/repro-build/app'
 BASE = ROOT / 'build/slim-preview/runtime'
 
@@ -26,7 +26,7 @@ def copy(src, dst):
 def main():
     global STAGE, CLEAN, BASE
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--version', default='1.2.0')
+    parser.add_argument('--version', default='1.4.0')
     parser.add_argument('--runtime', choices=['nvidia', 'cpu'], default='nvidia')
     parser.add_argument('--stage', type=Path, default=STAGE)
     parser.add_argument('--dependencies', type=Path, default=CLEAN)

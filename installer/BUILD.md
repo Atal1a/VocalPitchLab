@@ -26,16 +26,16 @@ CPU 环境使用 PyTorch 和 torchaudio 2.7.1 的 Windows x64 CPU wheels。地�
 <候选目录>/runtime/python.exe -I -B tests/package_gpu_check.py <候选目录> --output <测试结果目录>/gpu.json
 ```
 
-1.3.0 的 GitHub 附件包括 CPU 单文件安装包、NVIDIA 安装程序及其分卷、从 1.2.0 升级的单文件更新包和源码包。将同一版本的附件放入发布目录，允许按版本类型放入子目录。以下命令校验附件并生成 `assets.json` 和 `安装说明.txt`。
+1.4.0 的 GitHub 附件包括 CPU 单文件安装包、NVIDIA 安装程序及其分卷、分别供 CPU 和 NVIDIA 版从 1.3.0 升级的两个单文件更新包和源码包。将同一版本的附件放入发布目录，允许按版本类型放入子目录。以下命令校验附件并生成 `assets.json` 和 `安装说明.txt`。
 
 ```powershell
-python installer/prepare_github_assets.py --directory dist/VocalPitchLab-1.3.0
+python installer/prepare_github_assets.py --directory dist/VocalPitchLab-1.4.0
 ```
 
-常规安装包构建使用 Ultra64 分组固实压缩：
+NVIDIA 分卷安装包使用 Ultra64 分组固实压缩。
 
 ```powershell
-python installer/package_benchmark.py --stage <应用目录> --output <新的输出目录> --version 1.1.1 --profiles ultra64-solid --removals <组装报告目录>/optional-trim.json
+python installer/package_benchmark.py --stage <应用目录> --output <新的输出目录> --version 1.4.0 --profiles ultra64-solid --removals <组装报告目录>/optional-trim.json
 ```
 
 `build_preview.py` 和沙盒脚本用于本地验证。安装包未进行代码签名。
@@ -48,8 +48,8 @@ python installer/package_benchmark.py --stage <应用目录> --output <新的输
 使用独立目录保存候选包，正式安装包不作为构建输出目录。测试脚本需要构建环境安装 `psutil`。
 
 ```powershell
-python installer/prepare_delivery.py --version 1.1.1 --stage build/delivery-candidate --dependencies work/repro-build/app --base-runtime build/slim-preview/runtime --report-dir work/delivery-reports
-python installer/package_benchmark.py --stage build/delivery-candidate --output work/package-comparison --removals work/delivery-reports/optional-trim.json
+python installer/prepare_delivery.py --version 1.4.0 --stage build/delivery-candidate --dependencies work/repro-build/app --base-runtime build/slim-preview/runtime --report-dir work/delivery-reports
+python installer/package_benchmark.py --version 1.4.0 --stage build/delivery-candidate --output work/package-comparison --removals work/delivery-reports/optional-trim.json
 ```
 
 `package_benchmark.py` 比较 `fast`、`max`、`max-solid`、`ultra64-solid` 四种压缩配置。每组都会生成完整分卷安装包，安装到独立目录并核对文件 SHA-256。构建结果记录附件清单、体积、构建与安装耗时及进程树采样峰值内存。内存值采用 100 毫秒采样，不代表精确瞬时峰值。
@@ -72,8 +72,10 @@ python installer/package_benchmark.py --stage build/delivery-candidate --output 
 
 ## 独立更新包
 
+CPU 和 NVIDIA 版分别使用同一类型的旧版和新版目录，各构建一次。两个输出目录应分开，CPU 更新程序的文件名包含 `-cpu-update-`。
+
 ```powershell
-python installer/build_update.py --baseline <正式版应用目录> --stage <新版本应用目录> --from-version 1.1.0 --version 1.1.1 --output work/update-1.1.1 --removals <组装报告目录>/optional-trim.json
+python installer/build_update.py --baseline <正式版应用目录> --stage <新版本应用目录> --from-version 1.3.0 --version 1.4.0 --output <独立的更新包目录> --removals <组装报告目录>/optional-trim.json
 ```
 
 基线必须来自已发布且校验通过的完整安装包。构建器逐文件比较 SHA-256，默认只携带程序和资源的变化。需要替换 Python 运行环境内的依赖时，显式传入 `--include-runtime`。更新保留原有模型，为替换及移除的文件预留备份空间，并对较大的运行库更新使用分卷。模型、第三方分离代码或 FFmpeg 需要替换时仍使用完整安装包。

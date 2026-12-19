@@ -21,22 +21,39 @@ def available(lead=False):
     return all(p.is_file() for p in (folder/checkpoint, folder/config,
         ROOT/'vendor/separation-runtime/audio_separator/__init__.py'))
 
-def separate(audio,sr,device,folder,lead=False):
+def separate_file(model, source, progress):
+    instance = model.model_instance
+    if progress is not None:
+        # The pinned MDXC loop iterates this schedule once, including its short tail.
+        starts = instance._roformer_chunk_starts
+        instance._roformer_chunk_starts = lambda *args: progress.iterate(starts(*args))
+    try:
+        return model.separate(str(source), custom_output_names={'Vocals': 'v'})
+    finally:
+        if progress is not None:
+            del instance._roformer_chunk_starts
+
+
+def separate(audio,sr,device,folder,lead=False,*,progress=None):
     if not available(lead):raise FileNotFoundError('Separation model/runtime missing')
     if sr!=44100:raise ValueError('RoFormer expects 44100 Hz decoded audio')
     import torch
     from vocalpitchlab.audio.audio_io import ffmpeg_path
-    sys.path.insert(0,str(ROOT/'vendor/separation-runtime'))
-    os.environ['PATH']=str(Path(ffmpeg_path()).parent)+os.pathsep+os.environ['PATH']
+    runtime=str(ROOT/'vendor/separation-runtime')
+    if sys.path[:1] != [runtime]:sys.path.insert(0,runtime)
+    bin_dir=str(Path(ffmpeg_path()).parent)
+    if os.environ['PATH'].partition(os.pathsep)[0] != bin_dir:
+        os.environ['PATH']=bin_dir+os.pathsep+os.environ['PATH']
     from audio_separator.separator import Separator
-    torch.set_num_threads(4)
+    from vocalpitchlab.runtime.resource_policy import limit_analysis_threads, separation_segments, is_oom, clear
+    limit_analysis_threads()
     work=Path(folder)/('lead-separation' if lead else 'separation');work.mkdir(exist_ok=True)
-    gain=min(1.,.95/max(float(np.max(np.abs(audio))),1e-8))
+    peak=max(abs(float(audio.min())),abs(float(audio.max())))
+    gain=min(1.,.95/max(peak,1e-8))
     # Logical filename is used only to name output stems by the pinned runtime.
     # Keep FLOAT-WAV-equivalent rounding, without writing then rereading input.
-    source=work/'input.wav';scaled_audio=np.asarray(audio*gain,dtype=np.float32)
-    from vocalpitchlab.runtime.resource_policy import separation_segments, is_oom, clear
-    from vocalpitchlab.audio.separation_execution import select, configure_attention, precision_failure
+    source=work/'input.wav';scaled_audio=np.asarray(audio if gain==1 else audio*gain,dtype=np.float32)
+    from vocalpitchlab.audio.separation_execution import select, configure_attention, cpu_rotations, precision_failure
     import vocalpitchlab.audio.separation_pool as separation_pool
     policy=select(device);mode=policy['mode']
     attempts=[(device,segment,mode) for segment in separation_segments(device)]
@@ -79,7 +96,11 @@ def separate(audio,sr,device,folder,lead=False):
             inference_start=time.perf_counter()
             # Keep upstream atomic export paths below the Windows path limit in
             # long user profiles; the cache already identifies model and input.
-            paths=model.separate(str(source),custom_output_names={'Vocals':'v'})
+            if target=='cpu':
+                with cpu_rotations(lead):
+                    paths=separate_file(model,source,progress)
+            else:
+                paths=separate_file(model,source,progress)
             path=Path(paths[0]);path=path if path.is_absolute() else work/path
             separation_seconds=time.perf_counter()-inference_start
             read_start=time.perf_counter()
@@ -106,6 +127,8 @@ def separate(audio,sr,device,folder,lead=False):
                 attempts.insert(attempt+1,(target,segment,'fp32'))
                 print('VPL_RESOURCE: separation precision fallback to FP32',flush=True)
             else:raise
+            if progress is not None:
+                progress.update(0, 0)
         finally:
             del model;clear()
     raise RuntimeError('Separation exhausted allocation retries')

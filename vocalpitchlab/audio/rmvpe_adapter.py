@@ -16,27 +16,29 @@ class PitchEstimator:
             cpu_fallback()
             clear();self.device='cpu';self.engine=RMVPE(str(MODEL_ROOT/'rmvpe.pt'),is_half=False,device='cpu',use_jit=False)
 
-    def track(self, audio, sr, threshold=.03, chunk_seconds=20, return_salience=False):
+    def track(self, audio, sr, threshold=.03, chunk_seconds=20, return_salience=False, *, progress=None):
+        from vocalpitchlab.audio.audio_io import pitch_samples
         from vocalpitchlab.runtime.resource_policy import is_oom, clear
+        y = pitch_samples(audio, sr)
         for size in [chunk_seconds,5]:
-            try:return self._track(audio,sr,threshold,size,return_salience)
+            try:return self._track(y,threshold,size,return_salience,progress)
             except RuntimeError as error:
                 if not is_oom(error):raise
                 clear();print('VPL_RESOURCE: reducing RMVPE window',flush=True)
         from vocalpitchlab.runtime.resource_policy import cpu_fallback
         cpu_fallback()
         self.engine.model.cpu();del self.engine;clear();self.__init__('cpu')
-        return self._track(audio,sr,threshold,5,return_salience)
+        return self._track(y,threshold,5,return_salience,progress)
 
-    def _track(self, audio, sr, threshold=.03, chunk_seconds=20, return_salience=False):
-        y = librosa.resample(audio.mean(axis=1),orig_sr=sr,target_sr=16000)
+    def _track(self, y, threshold=.03, chunk_seconds=20, return_salience=False, progress=None):
         frames = (len(y)+159)//160
         raw = np.full(frames,np.nan)
         confidence = np.zeros(frames)
         salience = np.zeros((frames,360),dtype=np.float32) if return_salience else None
         chunk_frames = int(chunk_seconds*100)
         # All windows align with the 160-sample hop. Discard context predictions.
-        for first in range(0,frames,chunk_frames):
+        starts = range(0,frames,chunk_frames)
+        for first in progress.iterate(starts) if progress is not None else starts:
             last = min(frames,first+chunk_frames)
             context_first=max(0,first-100)
             context_last=min(frames,last+100)

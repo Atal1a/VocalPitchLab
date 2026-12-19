@@ -8,6 +8,10 @@ class RecordingChanged(ValueError):
     pass
 
 
+class QueuedFileChanged(ValueError):
+    """The user must confirm the new file by explicitly retrying the job."""
+
+
 def source_signature(path):
     stat = path.stat()
     return [stat.st_size, stat.st_mtime_ns]

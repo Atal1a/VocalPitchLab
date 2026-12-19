@@ -24,7 +24,11 @@ ArchitecturesInstallIn64BitMode=x64compatible
 UsePreviousAppDir=yes
 UsePreviousGroup=yes
 OutputDir={#UpdateDir}
+#ifdef CpuPackage
+OutputBaseFilename=VocalPitchLab-{#AppVersion}-windows-x64-cpu-update-from-{#FromVersion}
+#else
 OutputBaseFilename=VocalPitchLab-{#AppVersion}-windows-x64-update-from-{#FromVersion}
+#endif
 #ifdef RuntimeUpdate
 Compression=lzma2/ultra64
 DiskSpanning=yes

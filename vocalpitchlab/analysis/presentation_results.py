@@ -52,7 +52,7 @@ def read_curve(path):
     return arrays
 
 
-def prepare(song):
+def prepare(song, *, audio_digests=None):
     from vocalpitchlab.analysis.game_notes import display_cache_path, reconcile_notes, REFINEMENT_VERSION, RECONCILE_SETTINGS
     from vocalpitchlab.analysis.curve_reliability import display_weight, note_evidence, NOTE_EVIDENCE_VERSION as evidence_version, VERSION as display_version
     from vocalpitchlab.analysis.main_notes import extract, current_settings
@@ -61,12 +61,12 @@ def prepare(song):
     raw = display_cache_path(song)
     has_game = raw.is_file()
     signatures = {k: digest_file(curves[k]) for k in [key, 'crepe_full', 'rmvpe_vocals'] if k in curves}
-    signature = dict(version=PRESENTATION_VERSION, refinement=REFINEMENT_VERSION, evidence=evidence_version, display=display_version,
+    signature = dict(version=PRESENTATION_VERSION, refinement=REFINEMENT_VERSION, evidence=evidence_version, display=display_version, edge_evidence=1,
                      curves=signatures, game=digest_file(raw) if has_game else None,
                      fallback=current_settings() if not has_game else None, duration=song['duration'], settings=RECONCILE_SETTINGS)
 
     def build(folder):
-        times, midi, _ = read_curve(curves[key])
+        times, midi, tracked_score = read_curve(curves[key])
         scores = []
         for name in ['crepe_full', 'rmvpe_vocals']:
             if name in curves:
@@ -75,6 +75,12 @@ def prepare(song):
             else:
                 scores.append(np.zeros(len(times)))
         c, r = scores
+        if key == 'rmvpe_tracked':
+            # The auxiliary tracks only cover the normal band. The primary curve
+            # carries its own CREPE evidence for accepted peaks beyond that band.
+            hz = 440 * np.exp2((midi - 69) / 12)
+            outside = (hz < 65) | (hz > 1100)
+            c[outside] = tracked_score[outside]
         weight = display_weight(midi, c, r) if len(times) else np.array([])
         evidence = note_evidence(midi, c, r)
         original = json.loads(raw.read_text(encoding='utf-8'))['notes'] if has_game else extract(times, midi)
@@ -103,7 +109,14 @@ def prepare(song):
         np.savez_compressed(folder/'loudness.npz', time=t, level=v)
         atomic_json(folder/'gain.json', dict(gain=vocal_gain(song['audio']['original'], audio)))
         return dict(loudness=folder/'loudness.npz', gain=folder/'gain.json')
-    levels, loud_meta = stage('loudness', dict(version='rms-display-v2', audio=digest_file(audio), original=digest_file(song['audio']['original'])), loudness)
+    # Only the current analysis has verified both files. A separate refresh must hash them again.
+    if audio_digests is None:
+        original = Path(song['audio']['original'])
+        vocal_hash = digest_file(audio)
+        original_hash = vocal_hash if audio == original else digest_file(original)
+    else:
+        vocal_hash, original_hash = audio_digests
+    levels, loud_meta = stage('loudness', dict(version='rms-display-v2', audio=vocal_hash, original=original_hash), loudness)
     return dict(version=PRESENTATION_VERSION, refinement=REFINEMENT_VERSION, evidence_version=evidence_version,
                 display_version=display_version,
                 settings=RECONCILE_SETTINGS, fallback_settings=current_settings() if not has_game else None,

@@ -358,16 +358,17 @@ class GameNotes:
                 result.append((position,end,float(pitch)))
             position+=float(d)
         return result
-    def transcribe(self,audio,sr,cancel_event=None):
+    def transcribe(self,audio,sr,cancel_event=None,*,progress=None):
         import librosa
         if self._transcribed:self.__init__(*self._session_options)
         self._transcribed=True
         y=audio.mean(axis=1) if audio.ndim==2 else audio
-        target=self.config['samplerate'];y=librosa.resample(y,orig_sr=sr,target_sr=target).astype(np.float32)
+        target=self.config['samplerate'];y=librosa.resample(y,orig_sr=sr,target_sr=target).astype(np.float32,copy=False)
         # Bounded 20 s cores with 2 s context, ownership by interval midpoint.
         # Small reference clips run in one pass; no grid rounding of note pitch.
         total=len(y)/target;events=[]
-        for start in np.arange(0,total,20.):
+        starts = np.arange(0,total,20.)
+        for start in progress.iterate(starts) if progress is not None else starts:
             if cancel_event is not None and cancel_event.is_set():raise RuntimeError('Note preparation cancelled')
             end=min(total,start+20);left=max(0,start-2);right=min(total,end+2)
             for a,b,p in self.segment(y[round(left*target):round(right*target)]):

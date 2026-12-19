@@ -11,6 +11,55 @@ import uuid
 from vocalpitchlab.runtime.paths import DATA_ROOT
 
 
+@contextlib.contextmanager
+def cleanup_lock(root, *, wait):
+    from PySide6.QtCore import QLockFile
+    lock = QLockFile(str(root / '.vpl-cleaning.lock'))
+    lock.setStaleLockTime(0)
+    acquired = lock.lock() if wait else lock.tryLock(0)
+    if not acquired and lock.error() != QLockFile.LockError.LockFailedError:
+        raise OSError('Unable to lock the cache')
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            lock.unlock()
+
+
+@contextlib.contextmanager
+def using_cache(root):
+    """Allow concurrent analyses, but register under the same lock used by cleanup."""
+    marker = root / 'work' / f'.vpl-analysis-{uuid.uuid4().hex}.lock'
+    try:
+        with contextlib.ExitStack() as active:
+            with cleanup_lock(root, wait=True) as acquired:
+                if not acquired:
+                    raise OSError('Unable to register analysis')
+                active.enter_context(locked(marker))
+            yield
+    finally:
+        # On Windows a concurrent scan may still have the marker open.
+        with contextlib.suppress(PermissionError):
+            marker.unlink(missing_ok=True)
+
+
+def analysis_active(root):
+    # Probe only. A killed process leaves an unlocked file, never a permanent veto.
+    try:
+        markers = [p for p in (root / 'work').iterdir() if p.match('.vpl-analysis-*.lock')]
+    except FileNotFoundError:
+        return False
+    for path in markers:
+        try:
+            with locked(path, blocking=False):
+                pass
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
 def digest_file(path, interrupted=None):
     h = hashlib.sha256()
     with Path(path).open('rb') as stream:
@@ -32,11 +81,13 @@ def atomic_json(path, value):
 
 
 @contextlib.contextmanager
-def locked(path):
+def locked(path, *, blocking=True):
     """OS releases this lock even when the analysis worker is killed."""
-    with Path(path).open('a+b') as stream:
+    with Path(path).open('a+b' if blocking else 'r+b') as stream:
         stream.seek(0, 2)
         if stream.tell() == 0:
+            if not blocking:
+                raise BlockingIOError('Uninitialized stage lock')
             stream.write(b'0'); stream.flush()
         if os.name == 'nt':
             import msvcrt
@@ -45,10 +96,12 @@ def locked(path):
                     stream.seek(0); msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
                     break
                 except OSError:
+                    if not blocking:
+                        raise
                     time.sleep(.2)
         else:
             import fcntl
-            fcntl.flock(stream, fcntl.LOCK_EX)
+            fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         try:
             yield
         finally:
@@ -58,13 +111,17 @@ def locked(path):
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
 
+def stage_key(signature):
+    return hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
 def stage(name, signature, producer, *, after_publish=None):
     """Producer returns named files within its private work directory.
 
     Only a valid manifest publishes a stage. Interrupted/failed work directories
     remain unreferenced; no existing user result is removed or overwritten.
     """
-    key = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    key = stage_key(signature)
     folder = DATA_ROOT / 'results' / 'stages' / name / key
     folder.mkdir(parents=True, exist_ok=True)
     manifest = folder / 'complete.json'

@@ -53,15 +53,16 @@ class PackageSizeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):verify_assets(root,rows)
 
     def test_github_assets_include_both_editions_and_the_update(self):
-        prefix = 'VocalPitchLab-1.3.0-windows-x64'
+        prefix = 'VocalPitchLab-1.4.0-windows-x64'
         attachments = {
             f'{prefix}-cpu-offline-setup.exe': 'cpu',
             f'{prefix}-setup.exe': 'nvidia',
             f'{prefix}-setup-1.bin': 'nvidia',
             f'{prefix}-setup-2.bin': 'nvidia',
             f'{prefix}-setup-3.bin': 'nvidia',
-            f'{prefix}-update-from-1.2.0.exe': 'update-from-1.2.0',
-            'VocalPitchLab-1.3.0-source.zip': '',
+            f'{prefix}-cpu-update-from-1.3.0.exe': 'cpu-update',
+            f'{prefix}-update-from-1.3.0.exe': 'nvidia-update',
+            'VocalPitchLab-1.4.0-source.zip': '',
         }
         for nested in (True, False):
             with self.subTest(nested=nested), tempfile.TemporaryDirectory() as folder:
@@ -75,7 +76,8 @@ class PackageSizeTests(unittest.TestCase):
                 self.assertTrue(all((root / row['path']).is_file() for row in rows))
                 instructions = (root / '安装说明.txt').read_text(encoding='utf-8-sig')
                 self.assertIn(f'{prefix}-cpu-offline-setup.exe', instructions)
-                self.assertIn(f'{prefix}-update-from-1.2.0.exe', instructions)
+                self.assertIn(f'{prefix}-update-from-1.3.0.exe', instructions)
+                self.assertIn(f'{prefix}-cpu-update-from-1.3.0.exe', instructions)
                 self.assertNotIn(f'{prefix}-offline-setup.exe', instructions)
                 second_volume = (root / 'nvidia' if nested else root) / f'{prefix}-setup-2.bin'
                 second_volume.unlink()

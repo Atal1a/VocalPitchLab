@@ -50,6 +50,33 @@ def continuous_pitch(salience,rms,voiced_mask=None):
         out[~voiced_mask]=np.nan;chosen_score[~voiced_mask]=0
     return out,chosen_score
 
+def extend_pitch_range(pitch, score, rms, raw_hz, edge_hz, strength):
+    """Use sustained CREPE peaks outside the main tracker band on the same 10 ms grid."""
+    # CREPE includes one extra endpoint when the audio ends exactly on a hop.
+    hz = edge_hz[:len(pitch)]
+    confidence = strength[:len(pitch)]
+    eligible = (hz >= 32) & (confidence >= .30) & (rms > 10**(-55/20))
+    # A very high note may be tracked at half or a third of its fundamental.
+    ratio = hz / pitch
+    harmonic = (np.abs(ratio / 2 - 1) <= .03) | (np.abs(ratio / 3 - 1) <= .03)
+    eligible &= ~np.isfinite(pitch) | (score < .10) | ((hz > 1100) & harmonic)
+    indices = np.flatnonzero(eligible)
+    if not len(indices):
+        return
+    jumps = np.abs(np.diff(np.log2(hz[indices]))) > 1/12
+    cuts = np.flatnonzero((np.diff(indices) != 1) | jumps) + 1
+    for run in np.split(indices, cuts):
+        if len(run) < 10 or confidence[run].max() < .50:
+            continue
+        # Short bass transients can cross a vocal gap in a mix. Require agreement
+        # with raw RMVPE or at least 250 ms of support (about eight cycles at C1).
+        if hz[run[0]] < 65 and len(run) < 25:
+            if np.mean(np.abs(raw_hz[run] / hz[run] - 1) <= .03) < .5:
+                continue
+        pitch[run] = hz[run]
+        score[run] = confidence[run]
+
+
 class FCPE:
     def __init__(self,device='cuda'):
         import torch,sys

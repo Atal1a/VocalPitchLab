@@ -11,10 +11,25 @@ ApplicationWindow {
     width: 1380; height: 900; minimumWidth: 1060; minimumHeight: 720
     visible: true; title: "VocalPitchLab"; color: Theme.background
     property var s: backend.state
+    header: Rectangle {
+        objectName: "saveWarning"
+        visible: s.savePending
+        height: visible ? 54 : 0
+        color: Theme.panel
+        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line }
+        RowLayout {
+            anchors.fill: parent; anchors.leftMargin: 22; anchors.rightMargin: 22; spacing: 12
+            Rectangle { width: 8; height: 8; radius: 4; color: "#d68c24" }
+            Text { text: qsTr("曲库未保存"); font.pixelSize: 14; font.bold: true; color: Theme.text }
+            Text { Layout.fillWidth: true; text: qsTr("队列已暂停。正在自动重试，保存后将继续分析。"); font.pixelSize: 13; color: Theme.muted }
+            AppButton { objectName: "retrySaveButton"; primary: true; text: qsTr("重试保存"); onClicked: backend.retrySave() }
+        }
+    }
     readonly property bool reduceLoad: s.settings.reduceLoad === true
     property var playback: backend.playback
     onVisibilityChanged: backend.setPresentationVisible(win.visibility !== Window.Minimized && win.visibility !== Window.Hidden)
     property bool managing: false
+    readonly property var libraryRows: backend.visibleSongs
     property var selectedSongs: []
     property int selectionAnchor: -1
     onManagingChanged: if (!managing) clearSongSelection()
@@ -47,8 +62,11 @@ ApplicationWindow {
         if (managing || (modifiers & Qt.ControlModifier) || (modifiers & Qt.ShiftModifier)) {
             managing = true
             let next = selectedSongs.slice()
-            if ((modifiers & Qt.ShiftModifier) && selectionAnchor >= 0 && selectionAnchor < backend.songs.length) {
-                for (let i = Math.min(index,selectionAnchor); i <= Math.max(index,selectionAnchor); i++) if (next.indexOf(i) < 0) next.push(i)
+            if ((modifiers & Qt.ShiftModifier) && selectionAnchor >= 0) {
+                const order = libraryRows.map(row => row.index)
+                const start = order.indexOf(selectionAnchor)
+                const end = order.indexOf(index)
+                for (let i = Math.min(start,end); i <= Math.max(start,end); i++) if (next.indexOf(order[i]) < 0) next.push(order[i])
             } else {
                 let p = next.indexOf(index)
                 if (p >= 0) next.splice(p,1); else next.push(index)
@@ -86,13 +104,78 @@ ApplicationWindow {
         jobStemMenu.jobId = jobId
         jobStemMenu.tracks = tracks
         jobStemMenu.x = Math.min(point.x, win.width - jobStemMenu.width - 8)
-        jobStemMenu.y = Math.min(point.y, win.height - jobStemMenu.height - 8)
+        jobStemMenu.buttonBottom = point.y
+        jobStemMenu.buttonTop = point.y - button.height
         jobStemMenu.open()
+    }
+    component LibraryOption: ItemDelegate {
+        id: option
+        Layout.fillWidth: true; implicitHeight: 34; padding: 10
+        background: Rectangle {
+            radius: 8
+            color: option.highlighted ? Theme.selected : option.hovered || option.visualFocus ? Theme.hover : "transparent"
+        }
+        contentItem: RowLayout {
+            Text {
+                Layout.fillWidth: true; text: option.text; font.pixelSize: 13
+                color: option.highlighted ? Theme.accent : Theme.text
+            }
+            Text { visible: option.highlighted; text: "✓"; font.family: "Segoe UI Symbol"; font.pixelSize: 14; color: Theme.accent }
+        }
+    }
+    component PitchFitOption: ItemDelegate {
+        id: fitOption
+        required property string detail
+        Layout.fillWidth: true; implicitHeight: 48; padding: 10
+        highlighted: hovered || visualFocus
+        Accessible.description: detail
+        background: Rectangle {
+            radius: 8; color: fitOption.highlighted ? Theme.selected : "transparent"
+        }
+        contentItem: ColumnLayout {
+            spacing: 1
+            Text { text: fitOption.text; font.pixelSize: 13; font.weight: Font.DemiBold; color: fitOption.highlighted ? Theme.accent : Theme.text }
+            Text { text: fitOption.detail; font.pixelSize: 11; color: Theme.muted }
+        }
+    }
+    component ModeOption: ItemDelegate {
+        id: option
+        required property string mode
+        required property string detail
+        objectName: "mode-" + mode
+        Layout.fillWidth: true; implicitHeight: 50; padding: 10
+        highlighted: s.defaultSeparation === mode
+        onClicked: {
+            modeMenu.close()
+            backend.setAnalysisMode(mode)
+        }
+        background: Rectangle {
+            radius: 8
+            color: option.highlighted ? Theme.selected : option.hovered || option.visualFocus ? Theme.hover : "transparent"
+        }
+        contentItem: RowLayout {
+            ColumnLayout {
+                Layout.fillWidth: true; spacing: 1
+                Text { text: option.text; font.pixelSize: 13; font.weight: Font.DemiBold; color: option.highlighted ? Theme.accent : Theme.text }
+                Text { text: option.detail; font.pixelSize: 11; color: Theme.muted }
+            }
+            Text { visible: option.highlighted; text: "✓"; font.family: "Segoe UI Symbol"; color: Theme.accent; font.pixelSize: 15 }
+        }
+    }
+    AnalysisPreview {
+        id: previewPopup; objectName: "previewPopup"; parent: win.contentItem
+        session: backend.preview
+        progressLabel: s.previewLabel
+        progress: s.previewProgress
+        onClosed: backend.closePreview()
     }
     Popup {
         id: jobStemMenu; objectName: "jobStemMenu"; parent: win.contentItem
         property string jobId: ""
         property var tracks: []
+        property real buttonTop: 0
+        property real buttonBottom: 0
+        y: buttonBottom + height <= win.height - 8 ? buttonBottom : buttonTop - height
         padding: 6; width: 146
         background: Rectangle { radius: 12; color: Theme.panel; border.color: Theme.line }
         contentItem: ColumnLayout {
@@ -146,22 +229,177 @@ ApplicationWindow {
                 }
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 6
-                    AppButton { objectName: "importButton"; text: qsTr("＋ 导入歌曲"); primary: true; Layout.fillWidth: true; onClicked: { audioDialog.stemsOnly = false; audioDialog.open() } }
+                    Rectangle {
+                        Layout.fillWidth: true; implicitHeight: 36; radius: 10; color: Theme.accent
+                        AppButton {
+                            objectName: "importButton"; text: qsTr("＋ 导入歌曲"); primary: true
+                            anchors.left: parent.left; anchors.right: modeButton.left
+                            background: Rectangle { radius: 10; color: parent.hovered || parent.visualFocus ? "#20ffffff" : "transparent" }
+                            onClicked: { audioDialog.stemsOnly = false; audioDialog.open() }
+                        }
+                        Button {
+                            id: modeButton; objectName: "modeButton"; anchors.right: parent.right
+                            width: 40; height: parent.height; hoverEnabled: true
+                            Accessible.name: qsTr("分析模式")
+                            ToolTip.visible: hovered && !modeMenu.visible; ToolTip.delay: 450; ToolTip.text: Accessible.name
+                            background: Rectangle { radius: 10; color: modeButton.hovered || modeButton.visualFocus || modeMenu.visible ? "#20ffffff" : "transparent" }
+                            contentItem: Item {
+                                Rectangle { anchors.centerIn: parent; anchors.horizontalCenterOffset: -2; width: 7; height: 1.5; rotation: 45; color: Theme.dark ? "#10263e" : "white" }
+                                Rectangle { anchors.centerIn: parent; anchors.horizontalCenterOffset: 2; width: 7; height: 1.5; rotation: -45; color: Theme.dark ? "#10263e" : "white" }
+                            }
+                            onClicked: modeMenu.visible ? modeMenu.close() : modeMenu.open()
+                        }
+                        Rectangle { anchors.right: modeButton.left; anchors.verticalCenter: parent.verticalCenter; width: 1; height: 20; color: "#66ffffff" }
+                        Popup {
+                            id: modeMenu; objectName: "modeMenu"; popupType: Popup.Item
+                            x: -4; y: parent.height + 7; width: 212; padding: 7; focus: true
+                            closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                            background: Rectangle { radius: 13; color: Theme.panel; border.color: Theme.line }
+                            contentItem: ColumnLayout {
+                                spacing: 2
+                                Text { text: qsTr("分析模式"); Layout.leftMargin: 10; Layout.topMargin: 4; Layout.bottomMargin: 3; font.pixelSize: 11; color: Theme.muted }
+                                ModeOption { mode: "original"; text: qsTr("快速"); detail: qsTr("适合清唱录音") }
+                                ModeOption { mode: "mel_roformer"; text: qsTr("标准"); detail: qsTr("分离人声") }
+                                ModeOption { mode: "mel_bs"; text: qsTr("精细"); detail: qsTr("分离人声及和声") }
+                                Rectangle { Layout.fillWidth: true; Layout.leftMargin: 8; Layout.rightMargin: 8; implicitHeight: 1; color: Theme.line }
+                                ItemDelegate {
+                                    id: customMode; objectName: "mode-custom"
+                                    Layout.fillWidth: true; implicitHeight: 35; padding: 10
+                                    highlighted: s.defaultSeparation === "bs_only"
+                                    background: Rectangle { radius: 8; color: customMode.highlighted ? Theme.selected : customMode.hovered || customMode.visualFocus ? Theme.hover : "transparent" }
+                                    contentItem: Text {
+                                        text: customMode.highlighted ? qsTr("自定义：仅分离和声…") : qsTr("自定义分离设置…")
+                                        verticalAlignment: Text.AlignVCenter; font.pixelSize: 12; color: customMode.highlighted ? Theme.accent : Theme.text
+                                    }
+                                    onClicked: {
+                                        modeMenu.close()
+                                        settingsPopup.open()
+                                        Qt.callLater(function() {
+                                            settingsScroll.contentItem.contentY = Math.min(separationCard.y, Math.max(0, settingsScroll.contentHeight - settingsScroll.availableHeight))
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
                     AppButton { objectName: "importStemsButton"; text: qsTr("仅导出音轨"); Layout.fillWidth: true; implicitHeight: 28; enabled: s.canImportStems; onClicked: { audioDialog.stemsOnly = true; audioDialog.open() } }
                 }
-                RowLayout {
-                    Layout.topMargin: 14
-                    Text { text: qsTr("歌曲库"); color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true }
-                    AppButton { objectName: "manageButton"; text: managing ? qsTr("完成") : qsTr("批量管理"); onClicked: managing = !managing }
+                ColumnLayout {
+                    Layout.topMargin: 10; Layout.fillWidth: true; spacing: 7
+                    RowLayout {
+                        Text { text: qsTr("歌曲库"); color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true }
+                        AppButton { objectName: "manageButton"; implicitHeight: 30; text: managing ? qsTr("完成") : qsTr("批量管理"); onClicked: managing = !managing }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 6
+                        TextField {
+                            id: songSearch; objectName: "songSearch"
+                            Layout.fillWidth: true; Layout.minimumWidth: 0; implicitHeight: 34
+                            placeholderText: qsTr("搜索歌名或歌手"); Accessible.name: placeholderText
+                            color: Theme.text; placeholderTextColor: Theme.muted
+                            font.pixelSize: 12; selectByMouse: true
+                            leftPadding: 33; rightPadding: clearSearch.visible ? 27 : 8
+                            background: Rectangle {
+                                color: Theme.panel; radius: 9; border.color: songSearch.activeFocus ? Theme.accent : Theme.line
+                            }
+                            Item {
+                                x: 11; width: 15; height: 15; anchors.verticalCenter: parent.verticalCenter
+                                Rectangle { width: 11; height: 11; radius: 6; color: "transparent"; border.width: 1.5; border.color: Theme.muted }
+                                Rectangle { x: 8; y: 10.6; width: 6.4; height: 1.5; radius: 1; rotation: 45; color: Theme.muted }
+                            }
+                            Button {
+                                id: clearSearch; objectName: "clearSongSearch"; visible: songSearch.length > 0
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                width: 26; height: 30; padding: 0; Accessible.name: qsTr("清空搜索")
+                                background: Item {}
+                                contentItem: Text {
+                                    text: "×"; color: clearSearch.hovered ? Theme.accent : Theme.muted; font.pixelSize: 16
+                                    horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                                }
+                                onClicked: { songSearch.clear(); songList.forceActiveFocus() }
+                            }
+                            onTextChanged: { clearSongSelection(); backend.searchLibrary(text) }
+                            onAccepted: songList.forceActiveFocus()
+                            Keys.onEscapePressed: { clear(); songList.forceActiveFocus() }
+                        }
+                        Button {
+                            id: librarySortButton; objectName: "librarySortButton"
+                            Layout.preferredWidth: 34; implicitHeight: 34; padding: 0
+                            Accessible.name: qsTr("排序方式")
+                            ToolTip.visible: hovered && !librarySortMenu.visible; ToolTip.delay: 500; ToolTip.text: Accessible.name
+                            background: Rectangle {
+                                radius: 9; border.color: librarySortMenu.visible || librarySortButton.visualFocus ? Theme.accent : Theme.line
+                                color: librarySortMenu.visible ? Theme.selected : librarySortButton.hovered ? Theme.hover : Theme.panel
+                            }
+                            contentItem: Item {
+                                Column {
+                                    anchors.centerIn: parent; spacing: 3
+                                    Repeater {
+                                        model: [16, 11, 6]
+                                        Rectangle { required property int modelData; width: modelData; height: 1.6; radius: 1; color: Theme.accent }
+                                    }
+                                }
+                            }
+                            onClicked: librarySortMenu.visible ? librarySortMenu.close() : librarySortMenu.open()
+                            Popup {
+                                id: librarySortMenu; objectName: "librarySortMenu"; popupType: Popup.Item
+                                x: parent.width + 10; y: -4; width: 166; padding: 7; focus: true
+                                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                                readonly property string order: s.settings.librarySort
+                                readonly property bool descending: s.settings.libraryDescending
+                                function sortBy(key) {
+                                    choose(key, key === order ? descending : key === "import")
+                                }
+                                function choose(key, reverse) {
+                                    backend.sortLibrary(key, reverse)
+                                    close()
+                                }
+                                background: Rectangle { radius: 13; color: Theme.panel; border.color: Theme.line }
+                                contentItem: ColumnLayout {
+                                    spacing: 2
+                                    Text { text: qsTr("排序方式"); Layout.leftMargin: 9; Layout.topMargin: 2; Layout.bottomMargin: 3; font.pixelSize: 11; color: Theme.muted }
+                                    LibraryOption {
+                                        objectName: "sortByImport"; text: qsTr("导入时间"); highlighted: librarySortMenu.order === "import"
+                                        onClicked: librarySortMenu.sortBy("import")
+                                    }
+                                    LibraryOption {
+                                        objectName: "sortByName"; text: qsTr("歌曲名称"); highlighted: librarySortMenu.order === "name"
+                                        onClicked: librarySortMenu.sortBy("name")
+                                    }
+                                    LibraryOption {
+                                        objectName: "sortByDuration"; text: qsTr("歌曲时长"); highlighted: librarySortMenu.order === "duration"
+                                        onClicked: librarySortMenu.sortBy("duration")
+                                    }
+                                    Rectangle { Layout.fillWidth: true; Layout.margins: 5; implicitHeight: 1; color: Theme.line }
+                                    LibraryOption {
+                                        objectName: "sortFirst"
+                                        text: librarySortMenu.order === "import" ? qsTr("从新到旧") : librarySortMenu.order === "name" ? qsTr("名称升序") : qsTr("从短到长")
+                                        highlighted: librarySortMenu.descending === (librarySortMenu.order === "import")
+                                        onClicked: librarySortMenu.choose(librarySortMenu.order, librarySortMenu.order === "import")
+                                    }
+                                    LibraryOption {
+                                        objectName: "sortLast"
+                                        text: librarySortMenu.order === "import" ? qsTr("从旧到新") : librarySortMenu.order === "name" ? qsTr("名称降序") : qsTr("从长到短")
+                                        highlighted: librarySortMenu.descending !== (librarySortMenu.order === "import")
+                                        onClicked: librarySortMenu.choose(librarySortMenu.order, librarySortMenu.order !== "import")
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 RowLayout { visible: managing
-                    AppButton { text: qsTr("全选"); onClicked: { let a=[]; for(let i=0;i<backend.songs.length;i++) a.push(i); selectedSongs=a } }
+                    AppButton { objectName: "selectVisibleSongs"; text: qsTr("全选"); enabled: libraryRows.length > 0; onClicked: selectedSongs = libraryRows.map(row => row.index) }
                     AppButton { objectName: "deleteButton"; text: qsTr("移除 %1").arg(selectedSongs.length); enabled: selectedSongs.length > 0; tip: qsTr("只移出歌曲库，保留原文件"); onClicked: backend.deleteSongs(selectedSongs) }
                 }
                 Item {
                     id: songListFrame; Layout.fillWidth: true; Layout.fillHeight: true
+                    Text {
+                        objectName: "noSongMatches"; anchors.centerIn: parent; color: Theme.muted; font.pixelSize: 12
+                        visible: songSearch.text.trim().length > 0 && libraryRows.length === 0; text: qsTr("没有匹配的歌曲")
+                    }
                     ListView {
-                        id: songList; objectName: "songList"; anchors.fill: parent; clip: true; spacing: 6; model: backend.songs
+                        id: songList; objectName: "songList"; anchors.fill: parent; clip: true; spacing: 6; model: win.libraryRows
                         boundsBehavior: Flickable.StopAtBounds
                         delegate: Rectangle {
                             id: songRow
@@ -182,6 +420,7 @@ ApplicationWindow {
                             HoverHandler { id: songHover; cursorShape: Qt.PointingHandCursor }
                             MouseArea { id: songMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; acceptedButtons: Qt.LeftButton | Qt.RightButton
                                 onClicked: function(mouse) {
+                                    songList.forceActiveFocus()
                                     if (mouse.button === Qt.RightButton) { let p=songRow.mapToItem(win.contentItem,mouse.x,mouse.y); songContext.targetIndex=modelData.index; songContext.x=p.x; songContext.y=p.y; songContext.open() }
                                     else chooseSong(modelData.index,mouse.modifiers)
                                 }
@@ -195,24 +434,9 @@ ApplicationWindow {
                         }
                     }
                 }
-                ListView {
-                    objectName: "jobList"
-                    Layout.fillWidth: true; Layout.preferredHeight: Math.min(contentHeight,100); model: backend.jobs; clip: true
-                    delegate: ItemDelegate { id: jobRow; required property var modelData; objectName: "jobRow_" + modelData.id; width: ListView.view.width; height: 48; onClicked: backend.viewJob(modelData.id)
-                        contentItem: RowLayout {
-                            ColumnLayout {
-                                Layout.fillWidth: true; spacing: 2
-                                Text { text: jobRow.modelData.name; elide: Text.ElideRight; color: Theme.muted; font.pixelSize: 10; Layout.fillWidth: true }
-                                Text {
-                                    objectName: "jobRowStatus"
-                                    text: s.running && jobRow.modelData.id === s.jobId ? s.jobMessage : jobRow.modelData.message
-                                    elide: Text.ElideRight; color: Theme.muted; font.pixelSize: 10; Layout.fillWidth: true
-                                }
-                            }
-                            AppButton { id: rowExport; objectName: "exportJob_" + jobRow.modelData.id; visible: jobRow.modelData.canExport; enabled: !s.exportingStem; text: qsTr("导出"); onClicked: win.showJobStems(jobRow.modelData.id, rowExport) }
-                            AppButton { objectName: "removeJob_" + modelData.id; text: qsTr("删除"); tip: modelData.state === "running" ? qsTr("取消分析并删除任务") : qsTr("删除任务记录"); onClicked: backend.removeJob(modelData.id) }
-                        }
-                    }
+                TaskQueue {
+                    Layout.fillWidth: true; s: win.s
+                    onExportRequested: (key, button) => win.showJobStems(key, button)
                 }
                 AppButton { objectName: "undoDeleteButton"; visible: managing && s.canUndo; text: qsTr("撤销移除"); Layout.fillWidth: true; onClicked: { backend.undoDelete(); clearSongSelection() } }
                 AppButton { objectName: "settingsButton"; text: qsTr("设置"); Layout.fillWidth: true; onClicked: settingsPopup.open() }
@@ -222,7 +446,26 @@ ApplicationWindow {
             Layout.fillWidth: true; Layout.fillHeight: true; Layout.margins: 24; spacing: 18
             RowLayout {
                 Layout.topMargin: 7; Layout.bottomMargin: 5
-                Text { text: s.loaded ? s.title : qsTr("歌曲库"); color: Theme.text; font.pixelSize: 27; font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
+                Item {
+                    Layout.fillWidth: true; implicitHeight: 82
+                    Text {
+                        id: currentTitle; anchors.verticalCenter: parent.verticalCenter; width: parent.width
+                        text: s.loaded ? s.title : qsTr("歌曲库"); color: Theme.text
+                        font.pixelSize: 27; font.bold: true; elide: Text.ElideRight
+                    }
+                    RowLayout {
+                        anchors.top: currentTitle.bottom; width: Math.min(implicitWidth, parent.width); spacing: 10
+                        visible: toastTimer.running && s.canOpenResult
+                        Text {
+                            text: s.message; textFormat: Text.PlainText; Layout.fillWidth: true
+                            elide: Text.ElideMiddle; color: Theme.muted; font.pixelSize: 12
+                        }
+                        AppButton {
+                            objectName: "openCompletedSong"; text: qsTr("打开"); implicitHeight: 26
+                            onClicked: { toastTimer.stop(); backend.openCompletedSong() }
+                        }
+                    }
+                }
                 Rectangle {
                     objectName: "viewControlsPanel"
                     Layout.preferredWidth: 340; implicitHeight: 82; radius: 15
@@ -251,36 +494,173 @@ ApplicationWindow {
                                 background: Rectangle { radius: 6; color: s.span===0 ? Theme.selected : parent.hovered ? Theme.hover : "transparent"; Behavior on color { ColorAnimation { duration: 140 } } }
                             }
                             Item { Layout.fillWidth: true }
-                            AppButton { objectName: "adaptPitchButton"; enabled: s.loaded; text: qsTr("自适应"); implicitHeight: 22; onClicked: backend.adaptPitchRange() }
+                            AppButton {
+                                objectName: "pitchFitButton"; enabled: s.loaded; implicitHeight: 23
+                                text: qsTr("音域适配")
+                                leftPadding: 9; rightPadding: 23; implicitWidth: contentItem.implicitWidth + leftPadding + rightPadding
+                                Item {
+                                    anchors.right: parent.right; anchors.rightMargin: 9; anchors.verticalCenter: parent.verticalCenter; width: 10; height: 6
+                                    Rectangle { anchors.centerIn: parent; anchors.horizontalCenterOffset: -2; width: 7; height: 1.5; rotation: 45; color: Theme.text }
+                                    Rectangle { anchors.centerIn: parent; anchors.horizontalCenterOffset: 2; width: 7; height: 1.5; rotation: -45; color: Theme.text }
+                                }
+                                Accessible.name: qsTr("音域适配")
+                                onClicked: pitchFitMenu.visible ? pitchFitMenu.close() : pitchFitMenu.open()
+                                Popup {
+                                    id: pitchFitMenu; objectName: "pitchFitMenu"; popupType: Popup.Item
+                                    x: parent.width-width; y: parent.height+7; padding: 6; focus: true
+                                    width: Math.max(174, contentItem.implicitWidth+12)
+                                    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                                    background: Rectangle { color: Theme.panel; border.color: Theme.line; radius: 12 }
+                                    contentItem: ColumnLayout {
+                                        spacing: 2
+                                        PitchFitOption {
+                                            objectName: "adaptPitchButton"; text: qsTr("自适应"); detail: qsTr("聚焦常用音区")
+                                            onClicked: { pitchFitMenu.close(); backend.adaptPitchRange() }
+                                        }
+                                        PitchFitOption {
+                                            objectName: "fullPitchButton"; text: qsTr("全音域"); detail: qsTr("包含全曲最高和最低音")
+                                            onClicked: { pitchFitMenu.close(); backend.fitFullPitchRange() }
+                                        }
+                                    }
+                                }
+                            }
                             Text { text: s.loaded ? win.pitchLabel(s.low)+" – "+win.pitchLabel(s.high) : "—"; color: Theme.muted; font.pixelSize: 10 }
                         }
                     }
                 }
             }
             Rectangle {
-                objectName: "analysisCard"; visible: s.running || s.jobQueued || s.canRetry || s.jobStemsOnly; Layout.fillWidth: true; implicitHeight: 92; color: Theme.panel; radius: 16; border.color: Theme.line; border.width: .6
-                RowLayout { anchors.fill: parent; anchors.margins: 16; spacing: 18
-                    ColumnLayout { Layout.fillWidth: true; spacing: 10
-                        RowLayout { Layout.fillWidth: true
-                            Text { objectName: "analysisJobName"; text: s.jobName; font.pixelSize: 13; font.weight: Font.DemiBold; color: Theme.text; Layout.fillWidth: true; elide: Text.ElideRight }
-                            Text { text: s.running ? Math.round(s.jobProgress) + "%" : s.jobStemsOnly ? "" : s.jobQueued ? qsTr("排队中") : qsTr("待重试"); font.pixelSize: 12; color: Theme.muted }
-                        }
-                        Rectangle { Layout.fillWidth: true; implicitHeight: 5; radius: 2.5; color: Theme.control
-                            Rectangle { objectName: "analysisProgressFill"; height: parent.height; width: parent.width * Math.max(0, Math.min(1, s.jobProgress/100)); radius: 2.5; color: Theme.accent
+                id: analysisCard
+                objectName: "analysisCard"; visible: s.running || s.jobQueued || s.canRetry || s.jobStemsOnly
+                Layout.fillWidth: true; implicitHeight: 96
+                color: Theme.panel; radius: 16; border.color: Theme.line; border.width: .6
+                readonly property bool compact: width < 900
+                RowLayout {
+                    anchors.fill: parent; anchors.leftMargin: 21; anchors.rightMargin: 18
+                    spacing: analysisCard.compact ? 12 : 17
+                    Item {
+                        visible: s.running
+                        Layout.preferredWidth: 60; Layout.preferredHeight: 60
+                        Canvas {
+                            id: progressRing; objectName: "analysisProgressFill"; anchors.fill: parent
+                            readonly property real progress: Math.max(0, Math.min(1, s.jobProgress / 100))
+                            readonly property color track: Theme.dark ? Theme.line : "#e7eef7"
+                            readonly property color accent: Theme.accent
+                            onProgressChanged: requestPaint()
+                            onTrackChanged: requestPaint()
+                            onAccentChanged: requestPaint()
+                            onVisibleChanged: if (visible) requestPaint()
+                            onPaint: {
+                                const ctx = getContext("2d")
+                                ctx.reset()
+                                ctx.lineWidth = 5
+                                ctx.lineCap = "round"
+                                ctx.strokeStyle = track
+                                ctx.beginPath()
+                                ctx.arc(30, 30, 26, 0, 2 * Math.PI)
+                                ctx.stroke()
+                                if (progress > 0) {
+                                    ctx.strokeStyle = accent
+                                    ctx.beginPath()
+                                    ctx.arc(30, 30, 26, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * progress)
+                                    ctx.stroke()
+                                }
                             }
                         }
-                        Text { objectName: "analysisJobStatus"; text: s.jobText; font.pixelSize: 11; color: Theme.muted; Layout.fillWidth: true; elide: Text.ElideRight
-                            HoverHandler { id: jobStatusHover }
-                            ToolTip.visible: jobStatusHover.hovered
-                            ToolTip.text: s.jobText
-                            ToolTip.delay: 400
+                        Text {
+                            anchors.centerIn: parent; text: Math.round(progressRing.progress * 100) + "%"
+                            font.pixelSize: 16; font.family: "Segoe UI"; font.weight: Font.DemiBold; color: Theme.text
                         }
                     }
-                    AppButton { id: jobExport; objectName: "analysisJobExport"; visible: s.jobStemsReady; enabled: !s.exportingStem; text: qsTr("导出音轨"); onClicked: win.showJobStems(s.jobId, jobExport) }
-                    AppButton { objectName: "analyzeReadyJob"; visible: s.jobStemsOnly; text: qsTr("完整分析"); onClicked: backend.analyzeReadyJob(s.jobId) }
-                    AppButton { visible: s.running; text: qsTr("取消"); onClicked: backend.cancel() }
-                    AppButton { visible: s.canRetry; text: qsTr("重试"); onClicked: backend.retry() }
-                    AppButton { objectName: "removeDisplayedJob"; text: qsTr("删除"); tip: s.running ? qsTr("取消分析并删除任务") : qsTr("删除任务记录"); onClicked: backend.removeDisplayedJob() }
+                    ColumnLayout {
+                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: Infinity; spacing: 7
+                        RowLayout {
+                            Layout.fillWidth: true; Layout.maximumWidth: implicitWidth; Layout.alignment: Qt.AlignLeft; spacing: 10
+                            Text {
+                                objectName: "analysisJobName"; text: s.jobName; textFormat: Text.PlainText
+                                Layout.fillWidth: true; elide: Text.ElideRight; color: Theme.text
+                                font.pixelSize: 15; font.weight: Font.DemiBold
+                                HoverHandler { id: jobNameHover }
+                                ToolTip.visible: truncated && jobNameHover.hovered
+                                ToolTip.text: s.jobName
+                                ToolTip.delay: 400
+                            }
+                            Rectangle {
+                                visible: s.running && s.jobDevice.length > 0
+                                implicitWidth: deviceLabel.implicitWidth + 16; implicitHeight: 19; radius: 5; color: Theme.control
+                                Text {
+                                    id: deviceLabel; objectName: "analysisDevice"; anchors.centerIn: parent
+                                    text: s.jobDevice; color: Theme.muted; font.family: "Segoe UI"
+                                    font.pixelSize: 11; font.weight: Font.DemiBold
+                                }
+                                HoverHandler { id: deviceHover }
+                                ToolTip.visible: deviceHover.hovered
+                                ToolTip.text: s.jobText
+                                ToolTip.delay: 400
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true; Layout.maximumWidth: implicitWidth; Layout.alignment: Qt.AlignLeft; spacing: 10
+                            Text {
+                                objectName: "analysisJobStatus"; text: s.jobMessage; font.pixelSize: 12
+                                color: s.running ? Theme.accent : Theme.muted; Layout.fillWidth: true; elide: Text.ElideRight
+                                HoverHandler { id: jobStatusHover }
+                                ToolTip.visible: jobStatusHover.hovered
+                                ToolTip.text: s.jobText
+                                ToolTip.delay: 400
+                            }
+                            Text {
+                                objectName: "analysisSegments"; visible: text.length > 0; text: s.jobSegments
+                                font.pixelSize: 12; color: Theme.muted
+                            }
+                        }
+                    }
+                    Text {
+                        visible: s.jobQueued || s.canRetry; text: s.jobQueued ? qsTr("排队中") : qsTr("待重试")
+                        font.pixelSize: 12; color: Theme.muted
+                    }
+                    RowLayout {
+                        visible: s.running; Layout.fillWidth: false; spacing: analysisCard.compact ? 14 : 32
+                        Layout.rightMargin: analysisCard.compact ? 0 : 26
+                        ColumnLayout {
+                            spacing: 2
+                            Text { text: qsTr("已用时间"); font.pixelSize: 11; color: Theme.muted }
+                            Text {
+                                objectName: "analysisElapsed"; text: s.jobElapsed
+                                font.pixelSize: 19; font.family: "Segoe UI"; font.weight: Font.DemiBold; color: Theme.text
+                            }
+                        }
+                        Rectangle { implicitWidth: 1; implicitHeight: 32; color: Theme.line }
+                        ColumnLayout {
+                            spacing: 2
+                            Text { text: qsTr("本阶段剩余"); font.pixelSize: 11; color: Theme.muted }
+                            RowLayout {
+                                spacing: 4
+                                Text {
+                                    visible: s.jobStageEta.length > 0; text: qsTr("约"); font.pixelSize: 12
+                                    color: Theme.muted; Layout.alignment: Qt.AlignBaseline
+                                }
+                                Text {
+                                    objectName: "analysisStageEta"; text: s.jobStageEta || "—"
+                                    font.pixelSize: 19; font.family: "Segoe UI"; font.weight: Font.DemiBold
+                                    color: Theme.text; Layout.alignment: Qt.AlignBaseline
+                                }
+                            }
+                        }
+                    }
+                    GridLayout {
+                        columns: analysisCard.compact && s.canPreview && s.jobStemsReady ? 2 : 4
+                        columnSpacing: 8; rowSpacing: 6; Layout.fillWidth: false
+                        AppButton {
+                            objectName: "previewButton"; text: qsTr("预览"); primary: true; visible: s.canPreview
+                            onClicked: if (backend.openPreview(s.jobId)) previewPopup.open()
+                        }
+                        AppButton { id: jobExport; objectName: "analysisJobExport"; visible: s.jobStemsReady; enabled: !s.exportingStem; text: qsTr("导出音轨"); onClicked: win.showJobStems(s.jobId, jobExport) }
+                        AppButton { objectName: "analyzeReadyJob"; visible: s.jobStemsOnly; text: qsTr("完整分析"); onClicked: backend.analyzeReadyJob(s.jobId) }
+                        AppButton { visible: s.running; Layout.fillWidth: true; text: qsTr("取消"); onClicked: backend.cancel() }
+                        AppButton { visible: s.canRetry; text: qsTr("重试"); onClicked: backend.retry() }
+                        AppButton { objectName: "removeDisplayedJob"; Layout.fillWidth: true; text: qsTr("删除"); tip: s.running ? qsTr("取消分析并删除任务") : qsTr("删除任务记录"); onClicked: backend.removeDisplayedJob() }
+                    }
                 }
             }
             Item {
@@ -343,7 +723,7 @@ ApplicationWindow {
                         AppButton { objectName: "loopButton"; text: s.loop ? qsTr("循环中") : qsTr("循环"); primary: s.loop; onClicked: { if (!loopEditor) { backend.prepareLoop(); focusLoop() } loopEditor = !loopEditor } }
                         Item { Layout.fillWidth: true }
                         AppButton { objectName: "muteButton"; text: s.muted ? qsTr("静音") : qsTr("音量"); onClicked: backend.toggleMute() }
-                        TrackSlider { objectName: "volumeBar"; Layout.preferredWidth: 110; from: 0; to: 1; value: s.muted ? 0 : s.volume; onMoved: backend.setVolume(value) }
+                        TrackSlider { objectName: "volumeBar"; Layout.preferredWidth: 110; from: 0; to: 1; value: s.muted ? 0 : s.volume; onMoved: backend.setVolume(value); onPressedChanged: if (!pressed) backend.flushVolume() }
                         Text { text: s.muted ? "0%" : Math.round(s.volume * 100) + "%"; color: Theme.muted; font.pixelSize: 11; Layout.preferredWidth: 32 }
                     }
                     RowLayout {
@@ -385,6 +765,10 @@ ApplicationWindow {
             }
         }
     }
+    CacheManager {
+        id: cacheManager; objectName: "cacheManager"
+        onClosed: { backend.closeCache(); settingsPopup.open() }
+    }
     Popup {
         id: settingsPopup; objectName: "settingsPopup"; anchors.centerIn: parent; width: 530; height: Math.min(650,win.height-40); padding: 24; modal: true; popupType: Popup.Item
         background: Rectangle { radius: 24; color: Theme.panel; border.color: Theme.line
@@ -396,7 +780,14 @@ ApplicationWindow {
         onAboutToShow: { opacity = 1; scale = 1 }
         enter: Transition { NumberAnimation { property: "scale"; from: .97; to: 1; duration: 190; easing.type: Easing.OutCubic } }
         ColumnLayout { anchors.fill: parent; spacing: 16
-            RowLayout { Text { text: qsTr("设置"); color: Theme.text; font.pixelSize: 24; font.bold: true } Item { Layout.fillWidth: true } AppButton { text: qsTr("完成"); onClicked: settingsPopup.close() } }
+            RowLayout {
+                Text { text: qsTr("设置"); color: Theme.text; font.pixelSize: 24; font.bold: true; Layout.fillWidth: true }
+                AppButton {
+                    objectName: "cacheManagerButton"; text: qsTr("缓存空间")
+                    onClicked: { settingsPopup.close(); cacheManager.open() }
+                }
+                AppButton { objectName: "closeSettings"; text: qsTr("完成"); onClicked: settingsPopup.close() }
+            }
             ScrollView {
                 id: settingsScroll; objectName: "settingsScroll"; Layout.fillWidth: true; Layout.fillHeight: true; clip: true
                 contentWidth: availableWidth; contentHeight: settingsContent.implicitHeight
@@ -416,7 +807,7 @@ ApplicationWindow {
                         ColumnLayout { anchors.fill: parent; anchors.margins: 16; spacing: 12
                             Text { text: qsTr("钢琴试听音量"); color: Theme.text; font.pixelSize: 13 }
                             RowLayout { Layout.fillWidth: true
-                                TrackSlider { objectName: "pianoVolume"; Layout.fillWidth: true; from: 0; to: 1; value: s.settings.pianoVolume; onMoved: backend.setPianoVolume(value) }
+                                TrackSlider { objectName: "pianoVolume"; Layout.fillWidth: true; from: 0; to: 1; value: s.settings.pianoVolume; onMoved: backend.setPianoVolume(value); onPressedChanged: if (!pressed) backend.flushVolume() }
                                 Text { text: Math.round(s.settings.pianoVolume*100) + "%"; color: Theme.muted; font.pixelSize: 12; Layout.preferredWidth: 36 }
                             }
                         }
@@ -450,7 +841,7 @@ ApplicationWindow {
                 }
             }
             Rectangle {
-                objectName: "separationCard"
+                id: separationCard; objectName: "separationCard"
                 Layout.fillWidth: true; implicitHeight: separationContent.implicitHeight + 32; radius: 16; color: Theme.control
                 ColumnLayout {
                     id: separationContent; anchors.fill: parent; anchors.margins: 16; spacing: 0
@@ -496,12 +887,13 @@ ApplicationWindow {
         }
     }
     Rectangle {
-        id: toast; anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 26; width: Math.min(win.width-80,toastRow.implicitWidth+32); height: 48; radius: 14; color: Theme.panel; border.color: Theme.line; visible: toastTimer.running; z: 10
-        RowLayout { id: toastRow; anchors.centerIn: parent; spacing: 16
-            Text { text: s.message; color: Theme.text; font.pixelSize: 12 }
+        id: toast; anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 26; width: Math.min(win.width-80,toastRow.implicitWidth+32); height: 48; radius: 14; color: Theme.panel; border.color: Theme.line; visible: toastTimer.running && !s.canOpenResult; z: 10
+        RowLayout { id: toastRow; anchors.centerIn: parent; width: parent.width - 32; spacing: 16
+            Text { text: s.message; textFormat: Text.PlainText; Layout.fillWidth: true; elide: Text.ElideMiddle; color: Theme.text; font.pixelSize: 12 }
             AppButton { visible: s.canUndo; text: qsTr("撤销"); onClicked: { backend.undoDelete(); clearSongSelection() } }
         }
         Timer { id: toastTimer; objectName: "toastTimer"; interval: 6500 }
+        Component.onCompleted: if (s.feedbackId && s.message.length) toastTimer.start()
         Connections {
             target: backend
             function onChanged() {
@@ -509,6 +901,7 @@ ApplicationWindow {
                     win.lastMessage = s.message
                     win.lastFeedbackId = s.feedbackId
                     if (s.message.length) toastTimer.restart()
+                    else toastTimer.stop()
                 }
             }
         }
@@ -523,7 +916,7 @@ ApplicationWindow {
     }
     Connections {
         target: backend
-        function onLibraryChanged() { clearSongSelection() }
+        function onLibraryChanged() { songContext.close(); clearSongSelection() }
         function onContentChanged() { stemTracks=[]; Qt.callLater(function() { if (s.loaded) focusLoop() }) }
     }
 }

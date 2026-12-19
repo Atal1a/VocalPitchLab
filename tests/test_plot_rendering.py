@@ -221,6 +221,43 @@ class RenderCacheTests(unittest.TestCase):
         finally:
             self.view.setParentItem(None);window.close()
 
+    def test_wide_range_spaces_labels_but_keeps_each_key_playable(self):
+        b = self.backend
+        b.low,b.high = 24.,108.
+        b.start_piano_preview = Mock()
+        b.release_piano_preview = Mock()
+        view = self.view
+        layers = view.layers
+        _,top,_,h = view.geometry_values()
+        row = h/(b.high-b.low)
+        self.assertLess(view.block_height(h),row)
+        self.assertLess(max(pen.widthF() for pen in view.curve_pens(False,False)),row)
+        point = QPointF(30,top+(b.high-65)*row)
+        view.hover_point = point.toTuple()
+        b.preview_note = 66
+        b.preview_until = time.monotonic()+1
+        with patch.object(layers,'note_label',wraps=layers.note_label) as label:
+            image = QImage(800,360,QImage.Format.Format_ARGB32_Premultiplied)
+            painter = QPainter(image)
+            try:
+                view.paint(painter)
+            finally:
+                painter.end()
+            fallback = [entry.args[0] for entry in label.call_args_list]
+            self.assertIn(65,fallback)
+            self.assertIn(72,fallback)
+            self.assertTrue(all((hi-lo)*row >= 13 for lo,hi in zip(fallback,fallback[1:])))
+            label.reset_mock()
+            layers.h,layers.dpr = h,1
+            layers._keyboard([65,66])
+            self.assertEqual([entry.args[0] for entry in label.call_args_list],fallback)
+        for midi in (65,66):
+            event = Mock()
+            event.position.return_value = QPointF(30,top+(b.high-midi)*row)
+            view.mousePressEvent(event)
+            b.start_piano_preview.assert_called_with(midi,hold=True)
+            view.mouseReleaseEvent(event)
+
     def test_image_cache_evicts_by_bytes(self):
         cache = ImageCache(limit=1024)
         for i in range(10):
