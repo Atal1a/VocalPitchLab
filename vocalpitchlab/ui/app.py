@@ -10,7 +10,7 @@ from vocalpitchlab.runtime.paths import APP_ROOT, DATA_ROOT, prepare, worker_pyt
 from vocalpitchlab.runtime.playback import configure_backend
 configure_backend(DATA_ROOT)
 from vocalpitchlab.ui.localization import LANGUAGES, LocalizedEngine, compute_status, localized
-from vocalpitchlab.ui.plot_support import PresentationClock, lod_stride, stable_envelope, vocal_loudness, melody_outline, vocal_gain
+from vocalpitchlab.ui.plot_support import PresentationClock, lod_stride, stable_envelope, vocal_loudness, melody_outline, vocal_gain, bar_phase, beat_period, grid_ticks
 from vocalpitchlab.ui.plot_layers import PlotLayers
 # Python paint callbacks must share the GUI thread; a threaded scene graph can
 # deadlock synchronous window grabs while the GUI thread holds Python's GIL.
@@ -318,7 +318,7 @@ class Controller(QObject):
                 except (OSError, ValueError):
                     continue
         self.data.setdefault('jobs',[])
-        self.settings=dict(theme='system',hoverNotes=True,liveNotes=True,liveCurve=True,blocks=True,curve=True,volume=.65,pianoVolume=.65,pitchModel='tracked',noteMode='game',vocalSeparation=True,separationModel='mel_bs',compatiblePlayback=False,reduceLoad=False)
+        self.settings=dict(theme='system',hoverNotes=True,liveNotes=True,liveCurve=True,blocks=True,curve=True,volume=.65,pianoVolume=.65,pitchModel='tracked',noteMode='game',vocalSeparation=True,separationModel='mel_bs',compatiblePlayback=False,reduceLoad=False,beatsPerBar=4)
         self.settings.update(librarySort='import', libraryDescending=True)
         self.settings.update(self.data.get('settings',{}))
         self.library_terms = []
@@ -368,6 +368,7 @@ class Controller(QObject):
         self.volume_save = QTimer(self, singleShot=True, interval=400)
         self.volume_save.timeout.connect(self.save)
         self.t=0.;self.span=20.;self.low=48.;self.high=72.;self.auto=False;self.show_curve=True;self.show_blocks=True
+        self.beat_times=None;self.beat_accent=None;self.bpm=None;self.auto_bpm=None;self.bpm_estimated=True;self.grid_phase=0
         self.source='vocals';self.window_index=0;self.loop=False;self.pending=None;self.resume=False;self.changing=False;self.revision=0;self.buffer_seek=None
         self.loop_a=0.;self.loop_b=10.;self.loop_initialized=False;self.muted=False
         self.transport_wanted=False
@@ -433,7 +434,7 @@ class Controller(QObject):
             self.library_signature=signature;self.libraryChanged.emit()
     def remember_view(self):
         if self.song and self.preview_owner is None:
-            view=dict(position=self.t,span=self.span,low=self.low,high=self.high,source=self.source,detailSpan=getattr(self,'detail_span',20.))
+            view=dict(position=self.t,span=self.span,low=self.low,high=self.high,source=self.source,detailSpan=getattr(self,'detail_span',self.default_span()))
             if view!=self.song_view(self.song):self.save_view(self.song,view)
 
     def song_view(self,song):
@@ -455,7 +456,6 @@ class Controller(QObject):
             return
         self.views[key]=view
         song.pop('view',None)
-
     def persist_view(self):
         self.remember_view()
     def cache_in_use(self):
@@ -722,6 +722,8 @@ class Controller(QObject):
         return dict(loaded=bool(self.song),selected=self.selected,title=self.song['name'].replace('+-+',' · ') if self.song else self.text('你的歌声工作台'),
           duration=self.song['duration'] if self.song else 0,position=self.t,time=clock(self.t),total=clock(self.song['duration']) if self.song else '00:00',
           playing=self.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState,autoRange=self.auto,span=self.span,low=self.low,high=self.high,
+          bpm=self.bpm or 0.,autoBpm=self.auto_bpm or 0.,bpmEstimated=self.bpm_estimated,
+          bpmOverridden=bool(self.song and 'bpm_override' in self.song),barOffset=int(self.song.get('bar_offset',0)) if self.song else 0,
           blocks=self.show_blocks,curve=self.show_curve,source=self.source,loop=self.loop,windowIndex=self.window_index,count=len(self.notes),pitch=playback['pitch'],
           mainNote=playback['mainNote'],message=message,feedbackId=self.feedback_id,settings=self.settings,
           canOpenResult=bool(self.completed_song_id),savePending=self.save_pending,
@@ -862,6 +864,9 @@ class Controller(QObject):
             self.settings[key]=value
             if self.series:self.apply_pitch_model()
             self.save();self.changed.emit();return
+        if key=='beatsPerBar':
+            if int(value) not in (3,4,6):return
+            self.settings[key]=int(value);self.update_grid_phase();self.save();self.changed.emit();return
         if key=='theme' and value not in ['system','light','dark']:return
         self.settings[key]=value;self.show_blocks=self.settings['blocks'];self.show_curve=self.settings['curve'];self.save();self.changed.emit()
     @Slot(float)
@@ -1013,6 +1018,8 @@ class Controller(QObject):
         self.curve_reliability={};self.mode_notes={primary:notes};self.note_onsets=None
         self.game_notes_available=False;self.game_notes=[];self.game_mode_notes={};self.prepared_primary=None
         self.loudness=(np.array([0.]),np.array([.5]));refresh=False
+        # Stale beats would make default_span() read the previous song's tempo.
+        self.beat_times=None;self.beat_accent=None;self.bpm=None;self.auto_bpm=None;self.bpm_estimated=True;self.grid_phase=0
         try:
             self.install_presentation(song.get('presentation',{}))
         except RESULT_ERRORS:
@@ -1033,8 +1040,8 @@ class Controller(QObject):
         self.message=''
         self.completed_song_id = None
         view=self.song_view(song)
-        self.span=float(np.clip(view.get('span',20),0,300));self.t=float(np.clip(view.get('position',0),0,song['duration']))
-        self.detail_span=self.clamp_span(view.get('detailSpan',self.span or 20))
+        self.span=float(np.clip(view.get('span',self.default_span()),0,300));self.t=float(np.clip(view.get('position',0),0,song['duration']))
+        self.detail_span=self.clamp_span(view.get('detailSpan',self.span or self.default_span()))
         if self.span:self.span=self.clamp_span(self.span)
         self.source=view.get('source','vocals') if view.get('source','vocals') in song['audio'] else 'vocals'
         self.fitRange()
@@ -1057,6 +1064,60 @@ class Controller(QObject):
         self.game_notes_available=value.get('game_available',False)
         self.game_mode_notes[primary]=notes
         self.vocal_boost=float(value.get('gain',1.))
+        self.install_beats(value)
+
+    def install_beats(self,value):
+        from vocalpitchlab.analysis.presentation_results import load_beats
+        times,accent,bpm=load_beats(value)
+        override=self.song.get('bpm_override') if self.song else None
+        self.beat_accent=accent
+        self.auto_bpm=float(bpm) if bpm else None
+        # A manual tempo wins and switches the grid to uniform spacing.
+        self.beat_times=None if override else times
+        self.bpm=float(override) if override else float(bpm or 120.)
+        self.bpm_estimated=not bool(override or bpm)
+        self.update_grid_phase()
+
+    def update_grid_phase(self):
+        bars=max(1,int(self.settings.get('beatsPerBar',4)))
+        offset=int(self.song.get('bar_offset',0)) if self.song else 0
+        self.grid_phase=(bar_phase(self.beat_accent,bars)+offset)%bars
+
+    def bar_seconds(self):
+        # Measure the real beat gap when available so barsVisible matches the
+        # lines actually drawn; the ACF tempo and the DP grid differ slightly.
+        period=beat_period(getattr(self,'beat_times',None),self.bpm)
+        return int(self.settings.get('beatsPerBar',4))*period if period>0 else 0.
+
+    def default_span(self):
+        seconds=self.bar_seconds()*4
+        return self.clamp_span(seconds) if seconds>0 else 20.
+
+    @Slot(float)
+    def setBpm(self,value):
+        if not self.song:return
+        bpm=float(np.clip(value,40.,240.))
+        if abs(bpm-float(self.bpm or 0.))<1e-6:return
+        self.song['bpm_override']=bpm
+        # Keep the manual tempo and the real beats from disagreeing on screen.
+        self.bpm=bpm;self.bpm_estimated=False;self.beat_times=None
+        self.update_grid_phase();self.save();self.changed.emit()
+
+    @Slot()
+    def resetBpm(self):
+        if not self.song or 'bpm_override' not in self.song:return
+        self.song.pop('bpm_override',None)
+        self.install_beats(self.song.get('presentation',{}))
+        self.save();self.changed.emit()
+
+    @Slot(int)
+    def shiftBarOffset(self,steps):
+        if not self.song:return
+        # Keep the raw offset so the panel shows -1, -2 rather than wrapping to 3.
+        offset=int(self.song.get('bar_offset',0))+int(steps)
+        if offset:self.song['bar_offset']=offset
+        else:self.song.pop('bar_offset',None)
+        self.update_grid_phase();self.save();self.changed.emit()
 
     def queue_presentation(self,song,native_curve):
         token=(song['song_id'],song['audio']['vocals'],native_curve)
@@ -1069,6 +1130,7 @@ class Controller(QObject):
         if self.cache_task and self.cache_task.confirmed:return
         if self.closing or self.presentation_process or not self.presentation_queue:return
         token,song=self.presentation_queue.pop(0);self.presentation_active=(token,song)
+        self.feedback('正在更新节拍…')
         folder=DATA_ROOT/'work'/'presentation-jobs';folder.mkdir(parents=True,exist_ok=True)
         job=uuid.uuid4().hex;source=folder/(job+'-input.json');target=folder/(job+'-result.json')
         write_json(source,song)
@@ -1094,7 +1156,7 @@ class Controller(QObject):
                     if self.song is song:
                         self.install_presentation(value);self.apply_pitch_model();self.apply_audio()
                     song['presentation']=value;song['main_notes']=value['notes']
-                    self.save()
+                    self.save();self.feedback('节拍已更新。')
                 except (OSError,ValueError,KeyError,TypeError):
                     if self.song is song:self.feedback('音符整理未完成，暂时显示原有结果。')
         elif not self.closing and self.song and self.song['song_id']==token[0]:
@@ -1199,7 +1261,7 @@ class Controller(QObject):
         self.set_pitch_window((bottom+top)/2, max(12, top-bottom))
 
     @Slot()
-    def toggleOverview(self):self.setSpan(getattr(self,'detail_span',20.) if self.span==0 else 0.)
+    def toggleOverview(self):self.setSpan(getattr(self,'detail_span',self.default_span()) if self.span==0 else 0.)
     @Slot(str,int)
     def adjustView(self,kind,steps):
         if not self.song:return
@@ -1745,7 +1807,9 @@ class Controller(QObject):
         if current:self.remember_view()
         song=dict(song, name=old['name'], source=old.get('source') or song.get('source'),
                   source_signature=old.get('source_signature') or song.get('source_signature'))
-        new=dict(song,song_id=target_id,view=dict(old.get('view',{})),analysis_versions=combined_versions(old, song))
+        # Analysis output carries rebuild itself; user choices must be carried by hand.
+        carried={k:old[k] for k in ('bpm_override','bar_offset') if old.get(k)}
+        new=dict(song,song_id=target_id,view=dict(old.get('view',{})),analysis_versions=combined_versions(old, song),**carried)
         self.data['songs'][index]=new
         if current:
             loop_state=(self.loop,self.loop_a,self.loop_b,self.loop_initialized)
@@ -1809,6 +1873,22 @@ class Controller(QObject):
                 self.localizedContentChanged.emit()
                 self.changed.emit()
             return
+    @Slot(int)
+    def rebuildSong(self,index):
+        if not 0<=index<len(self.data['songs']):return
+        song=self.data['songs'][index];target=song.get('song_id')
+        if any(j.get('target_id')==target and j['state'] in ['running','queued'] for j in self.data['jobs']):
+            self.feedback('这首歌已在分析队列中。');return
+        source=Path(song.get('source',''))
+        if not source.is_file():source=Path(song['audio']['original'])
+        if not source.is_file():self.feedback('原音频已不存在，请重新导入。');return
+        # apply_song_separation short-circuits on a valid cache; a rebuild must not.
+        song['rebuild']=int(song.get('rebuild',0))+1
+        separation=(self.active_separation if self.song is song else None) or song.get('algorithm',{}).get('separation') or self.default_separation
+        self.data['jobs'].append(dict(id=uuid.uuid4().hex,source=str(source),target_id=target,
+            recording=recording_request(song),separation=separation,state='queued',progress=0,message='等待重新分析',
+            rebuild=song['rebuild']))
+        self.save();self.localizedContentChanged.emit();self.start_next();self.changed.emit()
 
     @Slot(str)
     def cancelQueued(self, key):
@@ -1865,12 +1945,14 @@ class Controller(QObject):
                 args=['-u',str(self.worker),job['source'],'--standalone','--result-file',str(self.result_file),'--separation',job.get('separation','htdemucs')]
                 if job.get('stems_only'):args.append('--stems-only')
                 if job.get('recording'):args.extend(['--recording',json.dumps(job['recording'])])
+                if job.get('rebuild'):args.extend(['--rebuild',str(job['rebuild'])])
                 p.start(worker_python(),args)
         if self.reusable_worker:
             request=dict(id=job['id'],source=job['source'],result_file=str(self.result_file),separation=job.get('separation','htdemucs'))
             if job.get('recording'):request['recording']=job['recording']
             elif job.get('signature'):request['signature']=job['signature']
             if job.get('stems_only'):request['stems_only']=True
+            if job.get('rebuild'):request['rebuild']=job['rebuild']
             self.process.write((json.dumps(request)+'\n').encode('utf-8'))
         self.localizedContentChanged.emit();self.changed.emit()
 
@@ -2300,11 +2382,14 @@ class PitchView(QQuickPaintedItem):
         pitches=[highlighted_pitch]
         if b.preview_note is not None and time.monotonic()<b.preview_until:pitches.append(b.preview_note)
         self.layers.paint_keyboard(p,y0,h,pitches)
-        # A fixed grid anchored to recording time, no variable edge labels.
-        raw=span/8;spacing=10**math.floor(math.log10(max(raw,.001)))
-        spacing*=next(v for v in [1,2,5,10] if v*spacing>=raw)
-        for tick in range(math.floor(left/spacing),math.ceil(right/spacing)+1):
-            p.setPen(QPen(QColor(grid),.5));p.drawLine(QPointF(x(tick*spacing),y0),QPointF(x(tick*spacing),y0+h))
+        # Same tick source as the tiled path, so both render identical lines.
+        beats=getattr(b,'beat_times',None);bpm=getattr(b,'bpm',None)
+        ticks,bars=grid_ticks(left,right,span,beats,beat_period(beats,bpm),
+                              getattr(b,'grid_phase',0),int(b.settings.get('beatsPerBar',4)),w)
+        bar_grid='#454a54' if dark else '#d6dbe3'
+        for tick,is_bar in zip(ticks,bars):
+            p.setPen(QPen(QColor(bar_grid if is_bar else grid),.5))
+            p.drawLine(QPointF(x(tick),y0),QPointF(x(tick),y0+h))
         p.restore();p.save();p.setClipRect(QRectF(x0,y0,w,h))
         if b.loop:p.fillRect(QRectF(x(b.loop_a),y0,x(b.loop_b)-x(b.loop_a),h),QColor('#124c97ff'))
         color=QColor(fg)
