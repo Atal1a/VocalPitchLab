@@ -108,7 +108,7 @@ def prepare_stems(source, separation, progress, recording, device, resource, cac
 
 
 def analyze(source, separation='mel_bs', progress=None, *, recording=None, stems_only=False, stems_ready=None,
-            segment_progress=None, curve_ready=None, vocals_ready=None, expected_signature=None):
+            segment_progress=None, curve_ready=None, vocals_ready=None, expected_signature=None, rebuild=0):
     from vocalpitchlab.analysis.pipeline_timing import Timeline
     from vocalpitchlab.runtime.resource_policy import device as select_device, clear, overlap_game, hardware, limit_analysis_threads
     import torch
@@ -130,6 +130,9 @@ def analyze(source, separation='mel_bs', progress=None, *, recording=None, stems
     metrics = {}
 
     def cached(name, signature, build, *, after_publish=None):
+        # Only an explicit rebuild perturbs the signature; adding rebuild=0 would
+        # invalidate every cache written before this feature existed.
+        if rebuild:signature = dict(signature, rebuild=rebuild)
         with timeline.span(name):paths, meta = stage(name, signature, build, after_publish=after_publish)
         if name in ['vocals','lead']:
             import json
@@ -250,6 +253,7 @@ def analyze(source, separation='mel_bs', progress=None, *, recording=None, stems
         clear()
     progress(96, '整理主要音符')
     from vocalpitchlab.analysis.presentation_results import prepare
+    if rebuild:song['rebuild'] = rebuild
     with timeline.span('presentation'):
         song['presentation'] = prepare(song, audio_digests=(vocal_key, metrics['decode']['content']['audio']))
     song['main_notes'] = song['presentation']['notes']
