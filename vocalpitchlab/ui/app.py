@@ -1698,7 +1698,7 @@ class Controller(QObject):
         if self.drag_view is not None:return self.drag_view
         duration=self.song['duration'] if self.song else 20
         width=duration if self.span==0 else min(self.span,duration)
-        left=max(0,min(self.t-width*.5,duration-width));return left,left+max(.01,width)
+        left=max(0,min(self.t-width*.3,duration-width));return left,left+max(.01,width)
     @Slot()
     def fitRange(self,notify=True):
         if not self.song or not self.series or self.primary not in self.series:return
