@@ -271,6 +271,7 @@ class MultiTrackUITests(unittest.TestCase):
             def setPosition(self, ms): self.position = ms
             def play(self): self.played += 1
             def stop(self): self.stopped = True
+            def playbackState(self): return QMediaPlayer.PlaybackState.StoppedState
         real_players = dict(c.mix_players)
         try:
             with patch.object(c, '_ensure_mix_outputs'):
@@ -380,6 +381,7 @@ class MultiTrackUITests(unittest.TestCase):
                 c.mix_players = fakes
                 c.changing = True
                 c._load_mix_sources(123)
+                c._pump_mix_load()
                 self.assertEqual([item[0] for item in c.mix_load_queue], ['harmony', 'instrumental'])
                 self.assertEqual(c.mix_loading, 'melody')
                 self.assertTrue(fakes['melody'].sources)
