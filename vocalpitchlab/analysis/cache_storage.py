@@ -20,6 +20,9 @@ _OUTPUTS = {
     'rmvpe': {'raw': 'rmvpe.csv', 'tracked': 'tracked.csv'},
     'presentation': {'notes': 'notes.json', 'evidence': 'evidence.npz'},
     'loudness': {'loudness': 'loudness.npz', 'gain': 'gain.json'},
+    'beats': {'beats': 'beats.npz', 'tempo': 'tempo.json'},
+    'harmony': {'audio': 'harmony.wav'},
+    'instrumental': {'audio': 'instrumental.wav'},
 }
 _KEY = re.compile('[a-f0-9]{64}')
 _WORK = re.compile(r'(?:w-[a-z0-9_]{8}|work-[a-f0-9]{32})')

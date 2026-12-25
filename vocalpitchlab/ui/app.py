@@ -31,6 +31,11 @@ LABELS={'crepe_full':'CREPE 完整版','crepe_tiny':'CREPE 轻量版','rmvpe_voc
 COLORS={'crepe_full':'#0072b2','crepe_tiny':'#b45309','rmvpe_vocals':'#b01874','tuned_vocals':'#111827'}
 PITCH_MODES={'fusion':'tuned_vocals','crepe':'crepe_full','rmvpe':'rmvpe_vocals','tracked':'rmvpe_tracked','fcpe':'fcpe'}
 LABELS.update(rmvpe_tracked='RMVPE 连续',fcpe='FCPE');COLORS.update(rmvpe_tracked='#0072b2',fcpe='#b01874')
+TRACK_KEYS=('melody','harmony','instrumental')
+TRACK_LABELS={'melody':'主旋律','harmony':'和声','instrumental':'伴奏'}
+TRACK_COLORS={'melody':('#6badff','#0071e3'),'harmony':('#f2b05e','#c27412'),'instrumental':('#63d3a6','#0f8a5f')}
+DEFAULT_TRACK='melody'
+FLAT_LOUDNESS=(np.array([0.]),np.array([.5]))
 def clock(t):return f'{int(t)//60:02d}:{t%60:05.2f}'
 
 
@@ -71,6 +76,19 @@ def read_view(path, song):
             result[key] = value
     if isinstance(view.get('source'), str):
         result['source'] = view['source']
+    if isinstance(view.get('activeTrack'), str):
+        result['activeTrack'] = view['activeTrack']
+    visible = view.get('visibleTracks')
+    if isinstance(visible, list) and all(isinstance(item, str) for item in visible):
+        result['visibleTracks'] = [item for item in visible if item in TRACK_KEYS]
+    volumes = view.get('trackVolumes')
+    if isinstance(volumes, dict):
+        result['trackVolumes'] = {key: float(np.clip(value, 0, 1)) for key, value in volumes.items()
+                                  if key in TRACK_KEYS and isinstance(value, (int, float)) and not isinstance(value, bool)}
+    muted = view.get('trackMuted')
+    if isinstance(muted, dict):
+        result['trackMuted'] = {key: bool(value) for key, value in muted.items()
+                                if key in TRACK_KEYS and isinstance(value, bool)}
     return result
 
 def local_path(value):return Path(QUrl(value).toLocalFile()) if str(value).startswith('file:') else Path(value)
@@ -88,7 +106,7 @@ def pending_match(job, signature, separation, stems_only):
 
 
 def audio_files(song):
-    """Pair the playable tracks with their own stage, including unsplit vocals."""
+    """Pair the playable tracks with their own digest for cache validation."""
     audio = song.get('audio', {})
     mode = song.get('algorithm', {}).get('separation')
     stages = song.get('stage_cache', {})
@@ -97,6 +115,10 @@ def audio_files(song):
                         (song.get('full_vocals'), 'vocals')):
         if path:
             yield path, stages.get(stage, {}).get('content', {}).get('audio')
+    for track in (song.get('tracks') or {}).values():
+        if not isinstance(track, dict) or not track.get('audio'):
+            continue
+        yield track['audio'], track.get('audio_sha256')
 
 
 def playable_audio(song, damaged=()):
@@ -131,6 +153,23 @@ def load_song_result(song):
 
     if not playable_audio(song):
         raise ValueError('Invalid playback audio')
+    tracks = song.get('tracks')
+    if tracks:
+        primary_track = tracks.get('melody') or next(iter(tracks.values()))
+        curves = {k: p for k, p in primary_track.get('curves', {}).items() if Path(p).is_file()}
+        primary = next((k for k in ['rmvpe_tracked', 'rmvpe_vocals', 'tuned_vocals', 'crepe_full'] if k in curves), None)
+        if primary is None:
+            raise ValueError('Missing primary pitch curve')
+        times, values, _ = read_curve(curves[primary])
+        if not len(times):
+            raise ValueError('Empty pitch timeline')
+        notes = []
+        notes_path = primary_track.get('notes')
+        if notes_path and Path(notes_path).is_file():
+            notes = json.loads(Path(notes_path).read_text(encoding='utf-8'))['notes']
+            if not isinstance(notes, list):
+                raise ValueError('Invalid note events')
+        return curves, primary, {primary: (times, values)}, notes
     curves = {k: p for k, p in song['curves'].items() if Path(p).is_file()}
     if song.get('result_format') == 2 and len(curves) != len(song['curves']):
         raise ValueError('Missing analysis curve')
@@ -288,6 +327,10 @@ class Controller(QObject):
         self._preview = self.preview_job = self.resume_song_id = None
         self.early_vocals = self.ready_curve = None
         self.job_stem_options = None
+        self.track_states = {}
+        self.active_track = DEFAULT_TRACK
+        self.visible_tracks = set()
+        self.notes_processes = {}
         self.save_pending = False
         self.save_retry = QTimer(self, singleShot=True, interval=1500)
         self.save_retry.timeout.connect(self.retrySave)
@@ -377,6 +420,7 @@ class Controller(QObject):
         self.clock_anchor=QElapsedTimer();self.clock_anchor.start();self.anchor_t=0.;self.presentation=PresentationClock();self.presentation.reset(0,time.monotonic());self.presentation_pending=False
         self.player=QMediaPlayer(self);self.output=QAudioOutput(self);self.output.setVolume(self.settings['volume']);self.player.setAudioOutput(self.output)
         self.vocal_player=QMediaPlayer(self);self.vocal_output=QAudioOutput(self);self.vocal_player.setAudioOutput(self.vocal_output);self.vocal_output.setMuted(True)
+        self.mix_players={};self.mix_outputs={};self.mix_load_queue=[];self.mix_loading=None;self.mix_load_position=0
         self.vocal_pending=False;self.vocal_player.mediaStatusChanged.connect(self.vocal_ready)
         self.audio_song=None;self.vocal_boost=1.;self.piano=None;self.preview_note=None;self.preview_until=0.;self.readout_time=-1.;self.readout_pitch='—';self.drag_view=None
         self.piano_held = False
@@ -434,7 +478,12 @@ class Controller(QObject):
             self.library_signature=signature;self.libraryChanged.emit()
     def remember_view(self):
         if self.song and self.preview_owner is None:
-            view=dict(position=self.t,span=self.span,low=self.low,high=self.high,source=self.source,detailSpan=getattr(self,'detail_span',self.default_span()))
+            view=dict(position=self.t,span=self.span,low=self.low,high=self.high,source=self.source,detailSpan=getattr(self,'detail_span',self.default_span()),
+                      activeTrack=self.active_track,visibleTracks=sorted(self.visible_tracks),
+                      trackVolumes={key: round(float(state.get('volume', 1.)), 4) for key, state in self.track_states.items()
+                                    if state.get('available')},
+                      trackMuted={key: bool(state.get('muted')) for key, state in self.track_states.items()
+                                  if state.get('available')})
             if view!=self.song_view(self.song):self.save_view(self.song,view)
 
     def song_view(self,song):
@@ -737,11 +786,9 @@ class Controller(QObject):
           previewLabel=self.text(preview_job.get('message','')) if preview_job else '',
           previewProgress=preview_job.get('progress',0) if preview_job else 0,
           exportingStem=self.stem_export is not None,
-          harmonySeparated=self.active_separation in ('mel_bs', 'bs_only'),
-          separationCached=bool(self.song and self.default_separation in self.song.get('analysis_versions',{})),
-          songSeparationBusy=bool(self.song and any(j.get('target_id')==self.song.get('song_id') and j['state'] in ['queued','running'] for j in self.data['jobs'])),
           activeNoteMode='game' if self.settings['noteMode']=='game' and getattr(self,'game_notes_available',False) else 'classic',
           activePitchModel=next((k for k,v in PITCH_MODES.items() if v==getattr(self,'primary',None)),self.settings['pitchModel']),
+          tracks=self.track_rows(),activeTrack=self.active_track,hasNotes=bool(getattr(self,'prepared_primary',None)),
           dark=self.dark,
           volume=self.settings['volume'],muted=self.muted,loopA=self.loop_a,loopB=self.loop_b,loopAText=clock(self.loop_a),loopBText=clock(self.loop_b),canUndo=bool(self.trash),
           jobElapsed=elapsed,jobStageEta=eta,jobSegments=segments,jobDevice=device_label,
@@ -751,9 +798,123 @@ class Controller(QObject):
           running=bool(self.active),canRetry=bool(job and self.can_retry(job)))
 
     def state_playing(self):return self.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState
+    def _multi_audio(self):
+        return bool(self.song and self.song.get('tracks') and self.track_states and self.preview_owner is None)
+
+    def _ensure_mix_outputs(self):
+        for track_id in TRACK_KEYS:
+            state=self.track_states.get(track_id)
+            if not (state and state.get('available')):
+                continue
+            if track_id not in self.mix_players:
+                player=QMediaPlayer(self);output=QAudioOutput(self);output.setMuted(True)
+                player.setAudioOutput(output)
+                player.mediaStatusChanged.connect(lambda status,key=track_id:self._mix_media_status(key,status))
+                player.errorOccurred.connect(lambda *args:self.feedback('音轨无法播放，请检查结果文件是否仍在原位置。'))
+                self.mix_players[track_id]=player;self.mix_outputs[track_id]=output
+
+    def _mix_media_status(self, track_id, status):
+        if track_id != self.mix_loading:
+            return
+        if status not in (QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia,
+                          QMediaPlayer.MediaStatus.InvalidMedia):
+            return
+        player=self.mix_players.get(track_id)
+        self.mix_loading=None
+        if player is not None and status != QMediaPlayer.MediaStatus.InvalidMedia:
+            player.setPosition(self.mix_load_position)
+        elif status == QMediaPlayer.MediaStatus.InvalidMedia:
+            self.feedback('音轨无法加载，请检查结果文件是否仍完整。')
+        self._pump_mix_load()
+
+    def _pump_mix_load(self):
+        # Windows Media Foundation can stall if several QMediaPlayers open long files at once.
+        if self.mix_loading or not self.mix_load_queue:
+            if not self.mix_load_queue and not self.mix_loading and self.state_playing() \
+                    and self.transport_wanted and self.source != 'original':
+                self._play_mix()
+            return
+        while self.mix_load_queue:
+            track_id,path=self.mix_load_queue.pop(0)
+            if not (path and Path(path).is_file()):
+                continue
+            self._ensure_mix_outputs()
+            player=self.mix_players.get(track_id)
+            if player is None:
+                continue
+            self.mix_loading=track_id
+            player.setSource(QUrl.fromLocalFile(path))
+            return
+
+    def _play_mix(self):
+        if self.source=='original' or self.mix_loading or self.mix_load_queue:
+            return
+        self._ensure_mix_outputs()
+        for track_id,player in self.mix_players.items():
+            state=self.track_states.get(track_id)
+            if not (state and state.get('available')) or not player.source().isValid():
+                continue
+            player.setPosition(self.player.position())
+            if player.playbackState()!=QMediaPlayer.PlaybackState.PlayingState:
+                player.play()
+
+    def _pause_mix(self):
+        for player in self.mix_players.values():
+            if player.playbackState()==QMediaPlayer.PlaybackState.PlayingState:
+                player.pause()
+
+    def _stop_mix(self):
+        for player in self.mix_players.values():
+            if player.playbackState()!=QMediaPlayer.PlaybackState.StoppedState:
+                player.stop()
+
+    def _sync_mix_position(self, ms):
+        if self.mix_loading or self.mix_load_queue:
+            self.mix_load_position=ms
+        for player in self.mix_players.values():
+            if player.source().isValid() and player.mediaStatus() != QMediaPlayer.MediaStatus.LoadingMedia:
+                player.setPosition(ms)
+
+    def _load_mix_sources(self, position):
+        self._ensure_mix_outputs()
+        self.mix_load_queue=[];self.mix_loading=None;self.mix_load_position=position
+        for track_id in TRACK_KEYS:
+            state=self.track_states.get(track_id)
+            path=state.get('audio') if state and state.get('available') else None
+            player=self.mix_players.get(track_id)
+            if player is None:
+                continue
+            player.stop()
+            if path and Path(path).is_file():
+                self.mix_load_queue.append((track_id,path))
+            else:
+                player.setSource(QUrl())
+
     def apply_audio(self):
-        self.output.setVolume(self.settings['volume']);self.vocal_output.setVolume(min(1,self.settings['volume']*self.vocal_boost))
-        self.output.setMuted(self.muted or self.source!='original');self.vocal_output.setMuted(self.muted or self.source not in ('vocals','full'))
+        if self._multi_audio():
+            self._ensure_mix_outputs()
+            if self.source=='original':
+                self.output.setVolume(1.)
+                self.output.setMuted(self.muted)
+                for output in self.mix_outputs.values():output.setMuted(True)
+                self.vocal_output.setMuted(True)
+                return
+            self.output.setMuted(True);self.vocal_output.setMuted(True)
+            for track_id,output in self.mix_outputs.items():
+                state=self.track_states.get(track_id)
+                if not (state and state.get('available')):
+                    output.setMuted(True);continue
+                output.setVolume(float(np.clip(state.get('volume',1.),0,1)))
+                output.setMuted(bool(state.get('muted',False)) or self.muted)
+            return
+        for output in self.mix_outputs.values():output.setMuted(True)
+        state=self.track_states.get(self.active_track) or {}
+        track_volume=float(state.get('volume',1.)) if state else 1.
+        track_muted=bool(state.get('muted',False)) if state else False
+        self.output.setVolume(self.settings['volume'])
+        self.vocal_output.setVolume(min(1,self.settings['volume']*self.vocal_boost*track_volume))
+        self.output.setMuted(self.muted or self.source!='original')
+        self.vocal_output.setMuted(self.muted or self.source not in ('vocals','full') or track_muted)
     def vocal_ready(self,status):
         if status==QMediaPlayer.MediaStatus.BufferedMedia and getattr(self,'vocal_buffer_pending',False):
             self.vocal_buffer_pending=False;song=self.audio_song
@@ -763,8 +924,10 @@ class Controller(QObject):
             song=self.audio_song
             def start():
                 if self.closing or self.audio_song is not song:return
-                self.vocal_player.setPosition(self.player.position())
-                if self.state_playing():self.vocal_player.play()
+                if self._multi_audio():self._play_mix()
+                else:
+                    self.vocal_player.setPosition(self.player.position())
+                    if self.state_playing():self.vocal_player.play()
             QTimer.singleShot(0,start)
     @Slot(int)
     def previewPiano(self,midi):
@@ -903,6 +1066,7 @@ class Controller(QObject):
             self.clear_transport()
             self.changing=True;self.player.stop();self.vocal_player.stop();self.player.setSource(QUrl());self.vocal_player.setSource(QUrl());self.audio_song=None;self.changing=False
             self.song=None;self.series={};self.notes=[];self.selected=-1;self.t=0.;self.loop=False;self.pending=None;self.buffer_seek=None;self.resume=False
+            self.track_states={};self.active_track=DEFAULT_TRACK;self.visible_tracks=set()
             if self.data['songs']:self.selectSong(min(targets[0],len(self.data['songs'])-1))
         elif current:self.selected=next(i for i,s in enumerate(self.data['songs']) if s is current)
         self.data['last_song']=max(0,self.selected);self.save();self.contentChanged.emit();self.feedback('已移除 {count} 首歌曲，原文件保留。', count=len(targets))
@@ -949,6 +1113,7 @@ class Controller(QObject):
     def clear_transport(self):
         self.transport_wanted=False
         self.loop_restart.stop()
+        self._pause_mix()
 
     def check_loop(self, position, *, ended=False):
         if not self.song or not self.loop or not self.transport_wanted or self.changing:
@@ -981,9 +1146,17 @@ class Controller(QObject):
             else:self.frameChanged.emit()
         else:self.release_piano_preview()
     def playback_changed(self,state):
-        if state==QMediaPlayer.PlaybackState.PlayingState:
+        if self._multi_audio():
+            if state==QMediaPlayer.PlaybackState.PlayingState:
+                self.transport_wanted=True
+                self._play_mix()
+            elif state==QMediaPlayer.PlaybackState.PausedState:
+                self.clear_transport()
+            else:
+                self.clear_transport();self._stop_mix()
+        elif state==QMediaPlayer.PlaybackState.PlayingState:
             self.transport_wanted=True
-            if self.active_separation != 'original':
+            if self.source != 'original' and self.active_track_audio():
                 self.vocal_player.setPosition(self.player.position());self.vocal_player.play()
         elif state==QMediaPlayer.PlaybackState.PausedState:
             self.clear_transport();self.vocal_player.pause()
@@ -1013,37 +1186,48 @@ class Controller(QObject):
             self.clear_transport()
             self.changing=True;self.player.stop();self.vocal_player.stop();self.changing=False
         song=self.data['songs'][index]
-        curves, primary, series, notes = result
-        self.song=song;self.selected=index;self.series=series;self.curve_paths=curves;self.primary=primary;self.notes=notes;self.compare=set();self.t=0.;self.loop=False;self.window_index=0
-        self.curve_reliability={};self.mode_notes={primary:notes};self.note_onsets=None
-        self.game_notes_available=False;self.game_notes=[];self.game_mode_notes={};self.prepared_primary=None
-        self.loudness=(np.array([0.]),np.array([.5]));refresh=False
+        self.song=song;self.selected=index;self.compare=set();self.t=0.;self.loop=False;self.window_index=0
+        self.note_onsets=None;self.game_notes_available=False;self.game_notes=[]
+        self.mode_notes={};self.game_mode_notes={};self.prepared_primary=None
+        self.curve_reliability={};self.loudness=(np.array([0.]),np.array([.5]))
+        self.track_states=self._build_track_states(song)
+        view=self.song_view(song)
+        volumes=view.get('trackVolumes') or {}
+        muted=view.get('trackMuted') or {}
+        for key,state in self.track_states.items():
+            if state.get('available'):
+                state['volume']=float(np.clip(volumes.get(key,1.),0,1))
+                state['muted']=bool(muted.get(key,False))
+        active=view.get('activeTrack')
+        if active not in self.track_states or not self.track_states[active].get('available'):
+            active=next((key for key in TRACK_KEYS if self.track_states.get(key,{}).get('available')),DEFAULT_TRACK)
+        self.active_track=active
+        visible=view.get('visibleTracks')
+        if isinstance(visible,list):
+            self.visible_tracks={key for key in visible if self.track_states.get(key,{}).get('available')}
+        else:
+            self.visible_tracks={active}
+        if not self.visible_tracks and self.track_states.get(active,{}).get('available'):
+            self.visible_tracks={active}
+        self.curve_paths={};self.series={};self.primary=None;self.notes=[]
         # Stale beats would make default_span() read the previous song's tempo.
         self.beat_times=None;self.beat_accent=None;self.bpm=None;self.auto_bpm=None;self.bpm_estimated=True;self.grid_phase=0
+        beats_value = song if song.get('beats') else song.get('presentation',{})
         try:
-            self.install_presentation(song.get('presentation',{}))
+            self.install_beats(beats_value)
         except RESULT_ERRORS:
-            refresh=True
-            # Retain the old cached blocks while a separate worker refreshes.
-            from vocalpitchlab.analysis.game_notes import display_cache_path
-            try:
-                path=display_cache_path(song)
-                if path.is_file():
-                    self.game_notes=json.loads(path.read_text(encoding='utf-8'))['notes']
-                    self.game_notes_available=True
-                    self.game_mode_notes[primary]=self.game_notes
-            except (OSError,ValueError,KeyError):pass
+            try:self.install_beats(song.get('presentation',{}))
+            except RESULT_ERRORS:pass
+        self._sync_active_track()
         self.apply_pitch_model()
-        if refresh:self.queue_presentation(dict(song,curves=curves),song['curves'].get('rmvpe_tracked'))
         self.loop_a=0.;self.loop_b=min(10,song['duration']);self.loop_initialized=False;self.anchor_t=0.;self.clock_anchor.restart()
         self.data['last_song']=index;self.contentChanged.emit()
         self.message=''
         self.completed_song_id = None
-        view=self.song_view(song)
         self.span=float(np.clip(view.get('span',self.default_span()),0,300));self.t=float(np.clip(view.get('position',0),0,song['duration']))
         self.detail_span=self.clamp_span(view.get('detailSpan',self.span or self.default_span()))
         if self.span:self.span=self.clamp_span(self.span)
-        self.source=view.get('source','vocals') if view.get('source','vocals') in song['audio'] else 'vocals'
+        self.source = 'vocals' if song.get('tracks') else (view.get('source','vocals') if view.get('source','vocals') in song['audio'] else 'vocals')
         self.fitRange()
         if view.get('high',0)>view.get('low',0):self.low=float(view['low']);self.high=float(view['high'])
         self.setPitchWidth(self.high-self.low)
@@ -1051,6 +1235,310 @@ class Controller(QObject):
         self.presentation.reset(self.t,time.monotonic())
         self.load_audio(self.source, keep_transport=keep_transport, resume=resume)
         self.changed.emit()
+
+    def _track_source(self, song):
+        raw = song.get('tracks')
+        if isinstance(raw, dict) and raw:
+            return raw
+        audio = song.get('audio', {})
+        stages = song.get('stage_cache', {})
+        digest = next((stages[key].get('content', {}).get('audio') for key in ('lead', 'vocals', 'decode')
+                       if isinstance(stages.get(key), dict)), None)
+        return {DEFAULT_TRACK: dict(id=DEFAULT_TRACK, audio=audio.get('vocals') or audio.get('original'),
+                                    audio_sha256=digest, curves=song.get('curves', {}),
+                                    notes=song.get('main_notes'), presentation=song.get('presentation'),
+                                    stage_cache=stages)}
+
+    def _build_track_states(self, song):
+        source = self._track_source(song)
+        states = {}
+        for track_id in TRACK_KEYS:
+            raw = source.get(track_id)
+            if not isinstance(raw, dict):
+                states[track_id] = dict(id=track_id, available=False, audio=None, audio_sha256=None,
+                                        curves={}, series={}, primary=None, notes=[], notes_path=None,
+                                        presentation=None, loudness=None, reliability=None,
+                                        volume=1., muted=False, notes_busy=False, notes_error=None)
+                continue
+            curves = {key: str(path) for key, path in (raw.get('curves') or {}).items()
+                      if path and Path(path).is_file()}
+            state = dict(id=track_id, available=True, audio=raw.get('audio'), audio_sha256=raw.get('audio_sha256'),
+                         curves=curves, series={}, primary=None, notes=[], notes_path=raw.get('notes'),
+                         presentation=raw.get('presentation'), loudness=FLAT_LOUDNESS, reliability=None,
+                         volume=1., muted=False,
+                         notes_busy=any(job['song_id'] == song.get('song_id') and job['track_id'] == track_id
+                                        for job in self.notes_processes.values()),
+                         notes_error=None)
+            if state['presentation']:
+                self._load_presentation_state(state, state['presentation'])
+            if not state['notes'] and state['notes_path'] and Path(state['notes_path']).is_file():
+                try:
+                    notes = json.loads(Path(state['notes_path']).read_text(encoding='utf-8'))['notes']
+                    if isinstance(notes, list):
+                        state['notes'] = notes
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+            states[track_id] = state
+        return states
+
+    def _load_presentation_state(self, state, value):
+        try:
+            from vocalpitchlab.analysis.presentation_results import load
+            notes, evidence, loudness = load(value)
+        except RESULT_ERRORS:
+            return False
+        state['notes'] = notes; state['loudness'] = loudness; state['reliability'] = evidence
+        state['presentation'] = value
+        if value.get('notes'):
+            state['notes_path'] = value['notes']
+        return True
+
+    def _ensure_state_series(self, state, key=None):
+        if not state or not state.get('available') or not state.get('curves'):
+            return None
+        if key not in state.get('curves', {}):
+            key = None
+        if key is None:
+            preferred = PITCH_MODES.get(self.settings.get('pitchModel'), 'rmvpe_tracked')
+            key = preferred if preferred in state['curves'] else next(
+                (item for item in ['rmvpe_tracked', 'rmvpe_vocals', 'tuned_vocals', 'crepe_full'] if item in state['curves']),
+                next(iter(state['curves'])))
+        if key not in state['series']:
+            from vocalpitchlab.analysis.presentation_results import read_curve
+            times, values, _ = read_curve(state['curves'][key])
+            state['series'][key] = (times, values)
+        return key
+
+    def _sync_active_track(self):
+        state = self.track_states.get(self.active_track)
+        if not state or not state.get('available'):
+            return
+        key = self._ensure_state_series(state)
+        self.curve_paths = state['curves']
+        if key is None:
+            self.series = {}; self.primary = None; self.notes = state.get('notes', [])
+            self.loudness = state.get('loudness') or FLAT_LOUDNESS
+            self.curve_reliability = {}
+            return
+        state['primary'] = key
+        self.series = state['series']; self.primary = key; self.notes = state.get('notes', [])
+        self.loudness = state.get('loudness') or FLAT_LOUDNESS
+        self.curve_reliability = {key: state['reliability']} if state.get('reliability') is not None else {}
+        self.prepared_primary = key if state.get('notes_path') and state.get('presentation') else None
+        self.game_notes_available = bool(state.get('notes_path') and state.get('presentation'))
+        try:self.vocal_boost = float(state.get('presentation', {}).get('gain', 1.)) if state.get('presentation') else 1.
+        except (OSError, ValueError, TypeError):self.vocal_boost = 1.
+
+    def track_color(self, track_id):
+        dark, light = TRACK_COLORS.get(track_id, ('#8bc4ff', '#175b9f'))
+        return dark if self.dark else light
+
+    def track_rows(self):
+        rows = []
+        for track_id in TRACK_KEYS:
+            state = self.track_states.get(track_id)
+            if not state:
+                continue
+            available = bool(state.get('available'))
+            has_notes = bool(state.get('notes_path') and state.get('presentation'))
+            error = state.get('notes_error') or ''
+            rows.append(dict(id=track_id, label=self.text(TRACK_LABELS[track_id]), color=self.track_color(track_id),
+                             visible=track_id in self.visible_tracks, active=track_id == self.active_track,
+                             available=available, hasCurves=bool(state.get('curves')),
+                             hasNotes=has_notes, notesBusy=bool(state.get('notes_busy')),
+                             notesError=error, needsNotes=available and bool(state.get('curves')) and not has_notes,
+                             volume=float(state.get('volume', 1.)), muted=bool(state.get('muted', False)),
+                             exporting=bool(self.stem_export),
+                             status=self.text('提取中…') if state.get('notes_busy') else
+                                    self.text('提取失败') if error else
+                                    self.text('音符已就绪') if has_notes else
+                                    self.text('仅音高曲线') if available and state.get('curves') else
+                                    self.text('未分离')))
+        return rows
+
+    def plot_tracks(self):
+        if not self.song:
+            return []
+        rows = []
+        for track_id in TRACK_KEYS:
+            if track_id not in self.visible_tracks:
+                continue
+            state = self.track_states.get(track_id)
+            if not state or not state.get('available'):
+                continue
+            key = state.get('primary') if track_id == self.active_track else None
+            key = self._ensure_state_series(state, key) if track_id == self.active_track else self._ensure_state_series(state)
+            if key is None:
+                continue
+            times, values = state['series'][key]
+            active = track_id == self.active_track
+            rows.append(dict(id=track_id, color=self.track_color(track_id), active=active,
+                             opacity=1. if active else .55, primary=key, series=(times, values),
+                             notes=state.get('notes', []), loudness=state.get('loudness') or FLAT_LOUDNESS,
+                             reliability=state.get('reliability')))
+        rows.sort(key=lambda row: 1 if row['active'] else 0)
+        return rows
+
+    def active_track_audio(self):
+        if not self.song:
+            return None
+        state = self.track_states.get(self.active_track)
+        path = state.get('audio') if state else None
+        return path or self.song.get('audio', {}).get('vocals')
+
+    @Slot(str)
+    def setActiveTrack(self, track_id):
+        if not self.song or track_id not in self.track_states:
+            return
+        state = self.track_states[track_id]
+        if not state.get('available'):
+            self.feedback('该音轨尚未分离，请重新分析。');return
+        if track_id == self.active_track:
+            return
+        self.active_track = track_id
+        self._sync_active_track()
+        self.apply_pitch_model()
+        if self.source != 'original' and not self._multi_audio():
+            path = self.active_track_audio()
+            if path:
+                self.swap_vocal_source(path)
+        self.apply_audio()
+        self.remember_view()
+        self.readout_time = -1.; self.readout_pitch = '—'; self.revision += 1
+        self.contentChanged.emit(); self.changed.emit()
+
+    @Slot(str)
+    def toggleTrackVisible(self, track_id):
+        if not self.song or track_id not in self.track_states:
+            return
+        state = self.track_states[track_id]
+        if not state.get('available'):
+            self.feedback('该音轨尚未分离，请重新分析。');return
+        if track_id in self.visible_tracks:
+            self.visible_tracks.discard(track_id)
+        else:
+            self._ensure_state_series(state)
+            self.visible_tracks.add(track_id)
+        self.remember_view()
+        self.changed.emit()
+
+    @Slot(str, float)
+    def setTrackVolume(self, track_id, value):
+        if not self.song or track_id not in self.track_states:
+            return
+        state = self.track_states[track_id]
+        if not state.get('available'):
+            return
+        state['volume'] = float(np.clip(value, 0, 1))
+        if state['volume'] > 0:
+            state['muted'] = False
+        self.apply_audio()
+
+    @Slot(str, float)
+    def commitTrackVolume(self, track_id, value):
+        # Persist and publish once on release; emitting per pixel recreates QML delegates mid-drag.
+        self.setTrackVolume(track_id, value)
+        if self.song:
+            self.remember_view()
+        self.changed.emit()
+
+    @Slot(str)
+    def toggleTrackMute(self, track_id):
+        if not self.song or track_id not in self.track_states:
+            return
+        state = self.track_states[track_id]
+        if not state.get('available'):
+            return
+        state['muted'] = not state.get('muted', False)
+        self.apply_audio()
+        self.remember_view()
+        self.changed.emit()
+
+    @Slot()
+    def flushTrackSettings(self):
+        if self.song:
+            self.remember_view()
+
+    @Slot(str)
+    def extractTrackNotes(self, track_id):
+        if not self.song or self.preview_owner is not None or track_id not in self.track_states:
+            return
+        state = self.track_states[track_id]
+        if not state.get('available') or not state.get('curves'):
+            self.feedback('该音轨尚未分离，请重新分析。');return
+        if state.get('notes_busy') or any(job['song_id'] == self.song.get('song_id') and job['track_id'] == track_id
+                                          for job in self.notes_processes.values()):
+            return
+        if state.get('notes_path') and state.get('presentation'):
+            self.feedback('该音轨音符已就绪。');return
+        folder = DATA_ROOT/'work'/'notes-jobs'; folder.mkdir(parents=True, exist_ok=True)
+        key = uuid.uuid4().hex
+        source = folder/(key+'-input.json'); target = folder/(key+'-result.json'); log = folder/(key+'.log')
+        try:
+            write_json(source, json.loads(json.dumps(self.song)))
+        except (OSError, ValueError, TypeError):
+            self.feedback('无法创建音符提取任务。');return
+        process = QProcess(self); process.setWorkingDirectory(str(ROOT))
+        process.setStandardOutputFile(str(log)); process.setStandardErrorFile(str(log).replace('.log', '-error.log'))
+        process.finished.connect(lambda code, *args, job=key, proc=process: self.notes_finished(job, proc, code))
+        process.errorOccurred.connect(lambda error, job=key, proc=process:
+                                      self.notes_finished(job, proc, -1) if error == QProcess.ProcessError.FailedToStart else None)
+        self.notes_processes[key] = dict(process=process, song_id=self.song.get('song_id'), track_id=track_id,
+                                         audio_sha256=state.get('audio_sha256'), target=str(target))
+        state['notes_busy'] = True; state['notes_error'] = None
+        process.start(worker_python(), ['-u', str(ROOT/'main.py'), '--track-notes', '--song-file', str(source),
+                                        '--track', track_id, '--result-file', str(target)])
+        self.update_cache_access(); self.changed.emit()
+
+    @Slot(str)
+    def retryTrackNotes(self, track_id):
+        state = self.track_states.get(track_id)
+        if state:
+            state['notes_error'] = None
+        self.extractTrackNotes(track_id)
+
+    def notes_finished(self, key, process, code):
+        info = self.notes_processes.pop(key, None)
+        process.deleteLater()
+        if not info:
+            return
+        song = next((item for item in self.data['songs'] if item.get('song_id') == info['song_id']), None)
+        state = self.track_states.get(info['track_id']) if self.song is song else None
+        if state is not None:
+            state['notes_busy'] = False
+        self.update_cache_access()
+        if self.closing:
+            return
+        patch = None
+        target = Path(info['target'])
+        if target.is_file():
+            try:
+                patch = json.loads(target.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                patch = None
+        if not patch or patch.get('failed') or code != 0 or not patch.get('notes') or not patch.get('presentation'):
+            error = (patch or {}).get('error') or '音符提取失败，请重试。'
+            if state is not None:
+                state['notes_error'] = error
+                if self.song is song:self.feedback(error)
+            self.changed.emit(); return
+        if song is None or (patch.get('audio_sha256') and info.get('audio_sha256') and patch['audio_sha256'] != info['audio_sha256']):
+            self.changed.emit(); return
+        if song.get('tracks') and info['track_id'] in song['tracks']:
+            track = song['tracks'][info['track_id']]
+            track['notes'] = patch['notes']; track['presentation'] = patch['presentation']
+            track['status'] = 'notes'; track['error'] = None
+            track.setdefault('stage_cache', {})['game'] = patch.get('game')
+        if info['track_id'] == DEFAULT_TRACK:
+            song['presentation'] = patch['presentation']; song['main_notes'] = patch['notes']
+        if self.song is song and state is not None:
+            state['notes_path'] = patch['notes']; state['presentation'] = patch['presentation']
+            self._load_presentation_state(state, patch['presentation'])
+            if info['track_id'] == self.active_track:
+                self._sync_active_track(); self.apply_pitch_model()
+            self.contentChanged.emit(); self.changed.emit()
+        self.save()
+        self.feedback('{track}音符已就绪。', track=self.text(TRACK_LABELS[info['track_id']]))
 
     def install_presentation(self,value):
         from vocalpitchlab.analysis.presentation_results import load
@@ -1170,6 +1658,23 @@ class Controller(QObject):
             self.series[key]=(times,values)
 
     def apply_pitch_model(self):
+        if self.song and self.track_states:
+            state=self.track_states.get(self.active_track)
+            if not state or not state.get('available'):
+                self.series={};self.notes=[];self.primary=None;self.contentChanged.emit();self.changed.emit();return
+            key=self._ensure_state_series(state,PITCH_MODES.get(self.settings['pitchModel'],'rmvpe_tracked'))
+            if key is None:key=self._ensure_state_series(state)
+            if key is None:
+                self.series={};self.notes=state.get('notes',[]);self.primary=None;return
+            state['primary']=key
+            self.series=state['series'];self.curve_paths=state['curves'];self.primary=key
+            self.notes=state.get('notes',[]);self.compare=set()
+            self.loudness=state.get('loudness') or FLAT_LOUDNESS
+            self.curve_reliability={key:state['reliability']} if state.get('reliability') is not None else {}
+            has_notes=bool(state.get('notes_path') and state.get('presentation'))
+            self.prepared_primary=key if has_notes else None;self.game_notes_available=has_notes
+            self.readout_time=-1.;self.readout_pitch='—';self.revision+=1
+            self.contentChanged.emit();self.changed.emit();return
         key=PITCH_MODES.get(self.settings['pitchModel'],'rmvpe_tracked')
         self.ensure_series(key)
         if key not in self.series:key=next(k for k in ['rmvpe_tracked','rmvpe_vocals','tuned_vocals','crepe_full'] if k in self.series)
@@ -1190,7 +1695,7 @@ class Controller(QObject):
         left=max(0,min(self.t-width*.3,duration-width));return left,left+max(.01,width)
     @Slot()
     def fitRange(self,notify=True):
-        if not self.song:return
+        if not self.song or not self.series or self.primary not in self.series:return
         previous=(self.low,self.high)
         a,b=self.x_range();times,values=self.series[self.primary];start=np.searchsorted(times,a);end=np.searchsorted(times,b,side='right');v=values[start:end];v=v[np.isfinite(v)]
         if not len(v):v=values[np.isfinite(values)]
@@ -1311,7 +1816,9 @@ class Controller(QObject):
         if self.pending is not None:self.pending=value
         if self.buffer_seek is not None:self.buffer_seek=value
         self.player.setPosition(value);self.position(value,True)
-        self.vocal_player.setPosition(value);self.readout_time=-1.
+        if self._multi_audio():self._sync_mix_position(value)
+        else:self.vocal_player.setPosition(value)
+        self.readout_time=-1.
     def position(self,ms,force=False):
         if self.changing:return
         audio_t=ms/1000
@@ -1329,15 +1836,30 @@ class Controller(QObject):
         if self.preview_owner is not None and source in ('vocals', 'full'):
             if not self.song or self.active_separation == 'original':
                 return
-            path = self.song.get('full_vocals') if source == 'full' else self.song['audio']['vocals']
+            path = self.song.get('full_vocals') if source == 'full' else self.active_track_audio()
             if not path:
                 return
             if self.vocal_player.source() != QUrl.fromLocalFile(path):
                 self.swap_vocal_source(path)
-        elif source not in ('original', 'vocals'):
+            self.load_audio(source)
+            self.remember_view()
             return
-        self.load_audio(source)
-        self.remember_view()
+        if source not in ('original', 'vocals'):
+            return
+        self.source = source
+        if self._multi_audio():
+            self.apply_audio()
+            if self.state_playing() and source != 'original': self._play_mix()
+            self.remember_view(); self.changed.emit(); return
+        if self.song and self.audio_song is self.song:
+            path = self.active_track_audio() if source == 'vocals' else None
+            target = QUrl.fromLocalFile(path) if path else QUrl()
+            if self.vocal_player.source() != target:
+                self.swap_vocal_source(path)
+            self.apply_audio(); self.remember_view(); self.changed.emit()
+        else:
+            self.load_audio(source)
+            self.remember_view()
 
     def load_audio(self, source, *, keep_transport=False, resume=False):
         self.source='original' if self.active_separation=='original' else source
@@ -1345,9 +1867,31 @@ class Controller(QObject):
         if self.audio_song is self.song:
             self.apply_audio();self.changed.emit();return
         self.audio_song=self.song
-        vocal_path = self.song['audio']['vocals'] if self.active_separation != 'original' else None
-        try:self.vocal_boost=float(self.song.get('presentation',{}).get('gain',1.))
-        except (OSError,ValueError,RuntimeError):self.vocal_boost=1.
+        if self._multi_audio():
+            if keep_transport:
+                self.t=self.player.position()/1000
+                self.presentation.reset(self.t,time.monotonic())
+            self.revision+=1
+            if not keep_transport:
+                self.pending=round(self.t*1000);self.buffer_seek=self.pending;self.resume=resume
+            self.changing=True
+            self.player.stop();self.vocal_player.stop();self.vocal_player.setSource(QUrl())
+            self._load_mix_sources(round(self.t*1000))
+            self.player.setSource(QUrl.fromLocalFile(self.song['audio']['original']))
+            self.apply_audio();self.changing=False;self.changed.emit()
+            self.media(self.player.mediaStatus())
+            if self.player.mediaStatus() in (QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia):
+                self._pump_mix_load()
+            return
+        if self.mix_players:
+            self.mix_load_queue=[];self.mix_loading=None
+            self._stop_mix()
+            for player in self.mix_players.values():player.setSource(QUrl())
+        vocal_path = self.active_track_audio() if self.source != 'original' else None
+        try:
+            state=self.track_states.get(self.active_track,{})
+            self.vocal_boost=float((state.get('presentation') or {}).get('gain',1.))
+        except (OSError,ValueError,RuntimeError,TypeError):self.vocal_boost=1.
         if keep_transport:
             self.t=self.player.position()/1000
             self.presentation.reset(self.t,time.monotonic())
@@ -1376,11 +1920,19 @@ class Controller(QObject):
         if status in (QMediaPlayer.MediaStatus.NoMedia, QMediaPlayer.MediaStatus.InvalidMedia):
             self.clear_transport()
         if status in [QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia] and self.pending is not None:
-            position=self.pending;self.pending=None;self.player.setPosition(position);self.vocal_player.setPosition(position)
+            position=self.pending;self.pending=None;self.player.setPosition(position)
+            if self._multi_audio():
+                self._sync_mix_position(position)
+                self._pump_mix_load()
+            else:self.vocal_player.setPosition(position)
             if self.resume:self.player.play()
+        if (self._multi_audio() and status in (QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia)
+                and self.mix_load_queue and not self.mix_loading):
+            self._pump_mix_load()
         if status==QMediaPlayer.MediaStatus.BufferedMedia and self.buffer_seek is not None:
             pos=self.buffer_seek;self.buffer_seek=None;revision=self.revision
             QTimer.singleShot(50,self,lambda:self.player.setPosition(pos) if revision==self.revision else None)
+            if self._multi_audio():self._sync_mix_position(pos)
     @Slot(int)
     def selectWindow(self,index):self.window_index=index;self.changed.emit()
     @Slot()
@@ -1543,6 +2095,22 @@ class Controller(QObject):
             return self.prepare_stem_export(song, self.stem_tracks(song), track)
         self.feedback('没有可导出的分离音轨。')
         return QUrl()
+
+    @Slot(str, result=QUrl)
+    def prepareTrackExport(self, track_id):
+        if self.closing or self.stem_export or self.stem_export_request:
+            return QUrl()
+        state = self.track_states.get(track_id)
+        if not self.song or not state or not state.get('available') or not state.get('audio'):
+            self.feedback('没有可导出的分离音轨。'); return QUrl()
+        source = Path(state['audio'])
+        if not source.is_file():
+            self.feedback('音轨文件不存在，无法导出。'); return QUrl()
+        self.stem_export_request = (self.song, (source,), {track_id: (source,)})
+        music = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.MusicLocation)
+        folder = Path(music) if music and Path(music).is_dir() else Path.home()
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', self.song.get('name', ''))[:120].strip(' .')
+        return QUrl.fromLocalFile(str(folder / f'{name or "audio"}-{track_id}.wav'))
 
     @Slot(str, result=QUrl)
     def prepareStemExport(self, track):
@@ -1822,39 +2390,6 @@ class Controller(QObject):
             self.select_song(index, result, keep_transport=keep_transport, resume=playing)
             self.loop,self.loop_a,self.loop_b,self.loop_initialized=loop_state
         return True
-    @Slot()
-    def applySeparation(self):
-        self.apply_song_separation(self.default_separation)
-    @Slot(bool)
-    def setSongHarmony(self,enabled):
-        if self.active_separation in ('original', 'bs_only'):
-            self.apply_song_separation('bs_only' if enabled else 'original')
-        else:
-            self.apply_song_separation('mel_bs' if enabled else 'mel_roformer')
-    def apply_song_separation(self,mode):
-        if not self.song:return
-        target=self.song['song_id']
-        if mode==self.active_separation:return
-        if any(j.get('target_id')==target and j['state'] in ['running','queued'] for j in self.data['jobs']):
-            self.feedback('这首歌已在分析队列中。');return
-        cached=self.song.get('analysis_versions',{}).get(mode)
-        if cached and same_recording(self.song, cached) and prepared_original(recording_request(cached)):
-            try:
-                self.install_analysis(cached,target)
-                self.save()
-            except RESULT_ERRORS:
-                pass
-            else:
-                self.feedback('已切换人声分离结果。');return
-        if mode in ('mel_roformer', 'mel_bs') and not self.high_quality_available:
-            self.feedback('人声模型尚未安装。');return
-        if mode in ('bs_only', 'mel_bs') and not self.harmony_available:
-            self.feedback('和声分离模型尚未安装。');return
-        source=self.song.get('source') or self.song['audio']['original']
-        self.data['jobs'].append(dict(id=uuid.uuid4().hex,source=source,target_id=target,
-            recording=recording_request(self.song),
-            separation=mode,state='queued',progress=0,message='等待重新分析'))
-        self.save();self.localizedContentChanged.emit();self.start_next();self.changed.emit()
     @Slot(str, int)
     def moveQueued(self, key, step):
         if step not in (-1, 1):
@@ -1882,7 +2417,7 @@ class Controller(QObject):
         source=Path(song.get('source',''))
         if not source.is_file():source=Path(song['audio']['original'])
         if not source.is_file():self.feedback('原音频已不存在，请重新导入。');return
-        # apply_song_separation short-circuits on a valid cache; a rebuild must not.
+        # Content-addressed stages would otherwise reuse the old curves; a rebuild must miss.
         song['rebuild']=int(song.get('rebuild',0))+1
         separation=(self.active_separation if self.song is song else None) or song.get('algorithm',{}).get('separation') or self.default_separation
         self.data['jobs'].append(dict(id=uuid.uuid4().hex,source=str(source),target_id=target,
@@ -2175,11 +2710,17 @@ class Controller(QObject):
             self.import_hashes.requestInterruption()
             self.import_hashes.wait()
         self.clear_transport()
+        self.mix_load_queue=[];self.mix_loading=None;self._stop_mix()
         if self.stem_export:
             self.stem_export.requestInterruption()
             self.stem_export.wait()
         if self.presentation_process:
             self.presentation_process.blockSignals(True);self.presentation_process.kill();self.presentation_process.waitForFinished(3000);self.presentation_process=None
+        for info in list(self.notes_processes.values()):
+            process = info.get('process')
+            if process is not None:
+                process.blockSignals(True);process.kill();process.waitForFinished(1000)
+        self.notes_processes.clear()
         self.remember_view();self.memory_timer.stop();self.changing=True;self.player.stop();self.changing=False
         self.vocal_player.stop()
         if self.piano:self.piano.close()
@@ -2233,8 +2774,14 @@ class PitchView(QQuickPaintedItem):
         return False
     def geometry_values(self):
         return 68,50,max(1,self.width()-80),max(1,self.height()-62)
-    def curve_samples(self,key,span,pixels):
-        b=self._controller;times,values=b.series[key]
+    def _multi_mode(self):
+        b=self._controller
+        return bool(b and hasattr(b,'plot_tracks') and getattr(b,'track_states',None)
+                    and isinstance(getattr(b,'song',None),dict) and b.song.get('tracks'))
+
+    def curve_samples(self,key,span,pixels,series=None):
+        b=self._controller
+        times,values=series if series is not None else b.series[key]
         if self.cache_song is not b.song:
             self.curve_cache.clear();self.cache_song=b.song
         step=(times[-1]-times[0])/max(1,len(times)-1) if len(times)>1 else .01
@@ -2352,6 +2899,29 @@ class PitchView(QQuickPaintedItem):
         return layer
     def interaction_context(self,left,right,x,y,x0,y0,w,h):
         b=self._controller
+        if self._multi_mode():
+            layers=b.plot_tracks()
+            active_layer=next((layer for layer in layers if layer.get('active')),layers[-1] if layers else None)
+            active_notes=active_layer['notes'] if active_layer else []
+            visible=[n for n in active_notes if n['end']>=left and n['start']<=right]
+            active=next((n for n in visible if n['start']<=b.t<n['end']),None)
+            hovered=None;key_pitch=None;key_notes=[]
+            if self.hover_point and b.settings['hoverNotes']:
+                hx,hy=self.hover_point
+                if 0<=hx<x0 and y0<=hy<=y0+h:
+                    key_pitch=int(round(b.high-(hy-y0)/h*(b.high-b.low)))
+                    if b.show_blocks:
+                        for layer in layers:
+                            key_notes.extend(n for n in layer['notes'] if n['midi']==key_pitch and n['end']>=left and n['start']<=right)
+                elif b.show_blocks and x0<=hx<=x0+w and y0<=hy<=y0+h:
+                    for layer in reversed(layers):
+                        note=next((n for n in layer['notes'] if n['end']>=left and n['start']<=right and
+                                   x(n['start'])-2<=hx<=x(n['end'])+2 and abs(hy-y(n['midi']))<=max(6,h*.4/(b.high-b.low))),None)
+                        if note:
+                            hovered=note;break
+            highlighted=hovered or (active if b.settings['liveNotes'] else None)
+            highlighted_pitch=key_pitch if key_pitch is not None else highlighted['midi'] if highlighted else None
+            return dict(visible=visible,active=active,hovered=hovered,key_pitch=key_pitch,key_notes=key_notes,highlighted_pitch=highlighted_pitch)
         visible=[n for n in b.notes if n['end']>=left and n['start']<=right]
         active=next((n for n in visible if n['start']<=b.t<n['end']),None)
         hovered=None;key_pitch=None;key_notes=[]
@@ -2365,11 +2935,64 @@ class PitchView(QQuickPaintedItem):
         highlighted=hovered or (active if b.settings['liveNotes'] else None)
         highlighted_pitch=key_pitch if key_pitch is not None else highlighted['midi'] if highlighted else None
         return dict(visible=visible,active=active,hovered=hovered,key_pitch=key_pitch,key_notes=key_notes,highlighted_pitch=highlighted_pitch)
+    def paint_multi(self,p):
+        b=self._controller;dark=b.dark;grid='#2b2e34' if dark else '#edf0f3';bg='#202226' if dark else '#ffffff'
+        x0,y0,w,h=self.geometry_values();left,right=b.x_range();span=min(b.span or b.song['duration'],b.song['duration'])
+        x=lambda t:x0+(t-left)/span*w;y=lambda m:y0+(b.high-m)/(b.high-b.low)*h
+        p.fillRect(self.boundingRect(),QColor(bg))
+        context=self.interaction_context(left,right,x,y,x0,y0,w,h)
+        p.setFont(QFont('Microsoft YaHei',9))
+        p.save();p.setClipRect(QRectF(0,y0,self.width(),h))
+        self.layers.paint_grid(p,x0,w,h,y,getattr(self.layers,'row_tint',None))
+        pitches=[context['highlighted_pitch']]
+        if b.preview_note is not None and time.monotonic()<b.preview_until:pitches.append(b.preview_note)
+        self.layers.paint_keyboard(p,y0,h,pitches)
+        beats=getattr(b,'beat_times',None);bpm=getattr(b,'bpm',None)
+        ticks,bars=grid_ticks(left,right,span,beats,beat_period(beats,bpm),
+                              getattr(b,'grid_phase',0),int(b.settings.get('beatsPerBar',4)),w)
+        bar_grid='#454a54' if dark else '#d6dbe3'
+        for tick,is_bar in zip(ticks,bars):
+            p.setPen(QPen(QColor(bar_grid if is_bar else grid),.5))
+            p.drawLine(QPointF(x(tick),y0),QPointF(x(tick),y0+h))
+        p.restore();p.save();p.setClipRect(QRectF(x0,y0,w,h))
+        if b.loop:p.fillRect(QRectF(x(b.loop_a),y0,x(b.loop_b)-x(b.loop_a),h),QColor('#124c97ff'))
+        for layer in b.plot_tracks():
+            color=QColor(layer['color']);opacity=float(layer.get('opacity',1.))
+            if b.show_blocks:
+                nh=self.block_height(h);fill=QColor(color);fill.setAlphaF(.30*opacity)
+                stroke=QColor(color);stroke.setAlphaF(opacity);pen=QPen(stroke,.9 if layer.get('active') else .7)
+                for note in layer['notes']:
+                    if note['end']<left or note['start']>right:continue
+                    rect=QRectF(x(note['start']),y(note['midi'])-nh/2,max(1.5,x(note['end'])-x(note['start'])),nh)
+                    p.setBrush(fill);p.setPen(pen);p.drawRoundedRect(rect,min(3.,rect.height()/2),min(3.,rect.height()/2))
+            if b.show_curve:
+                times,values=self.curve_samples(layer['primary'],span,w,layer['series'])
+                stroke=QColor(color);stroke.setAlphaF(opacity)
+                pen=QPen(stroke,2.0 if layer.get('active') else 1.4)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap);pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                p.setPen(pen);p.setBrush(Qt.BrushStyle.NoBrush)
+                path=QPainterPath();drawing=False
+                a=max(0,int(np.searchsorted(times,left))-1);c=min(len(times),int(np.searchsorted(times,right))+1)
+                for t,v in zip(times[a:c],values[a:c]):
+                    if not np.isfinite(v):drawing=False;continue
+                    point=QPointF(x(t),y(v))
+                    if drawing:path.lineTo(point)
+                    else:path.moveTo(point);drawing=True
+                p.drawPath(path)
+        if b.loop:
+            for edge,label in [(b.loop_a,'A'),(b.loop_b,'B')]:
+                p.setPen(QPen(QColor('#6badff' if dark else '#0071e3'),1.3));p.drawLine(QPointF(x(edge),y0),QPointF(x(edge),y0+h))
+                p.setBrush(QColor('#6badff' if dark else '#0071e3'));p.drawRoundedRect(QRectF(x(edge)-8,y0,16,20),4,4)
+                p.setPen(QColor('#101834' if dark else '#ffffff'));p.drawText(QRectF(x(edge)-8,y0,16,20),Qt.AlignmentFlag.AlignCenter,label)
+        p.setPen(QPen(QColor('#60aaff' if dark else '#0071e3'),1.3));p.drawLine(QPointF(x(b.t),y0),QPointF(x(b.t),y0+h));p.restore()
+
     def paint(self,p):
         b=self._controller
         if not b or not b.song:return
         if self.layers.active:
             self.layers.paint_background(p);return
+        if self._multi_mode():
+            self.paint_multi(p);return
         state=b.playback;dark=b.dark;fg='#e0e7f4' if dark else '#344761';muted='#9eaec5' if dark else '#72809a';grid='#2b2e34' if dark else '#edf0f3';bg='#202226' if dark else '#ffffff'
         x0,y0,w,h=self.geometry_values();left,right=b.x_range();span=min(b.span or b.song['duration'],b.song['duration'])
         x=lambda t:x0+(t-left)/span*w;y=lambda m:y0+(b.high-m)/(b.high-b.low)*h

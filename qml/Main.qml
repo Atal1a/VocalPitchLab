@@ -34,7 +34,7 @@ ApplicationWindow {
     property int selectionAnchor: -1
     onManagingChanged: if (!managing) clearSongSelection()
     property bool loopEditor: false
-    property var stemTracks: []
+    property bool trackEditor: false
     readonly property var stemLabels: ({
         "vocals": qsTr("人声"), "lead-vocals": qsTr("主唱"), "instrumental": qsTr("伴奏"),
         "backing-vocals": qsTr("和声"), "backing-mix": qsTr("和声与伴奏")
@@ -679,9 +679,10 @@ ApplicationWindow {
                 }
             }
             Rectangle {
-                Layout.fillWidth: true; implicitHeight: (loopEditor && s.loaded ? 202 : 114) + (stemOptions.visible ? 46 : 0); radius: 18; color: Theme.dark ? "#ef24262b" : "#edffffff"; border.color: Theme.line; border.width: .5
+                id: playerCard
+                Layout.fillWidth: true; implicitHeight: playerColumn.implicitHeight + 38; radius: 18; color: Theme.dark ? "#ef24262b" : "#edffffff"; border.color: Theme.line; border.width: .5
                 Behavior on implicitHeight { NumberAnimation { duration: Theme.motion ? 170 : 0; easing.type: Easing.OutCubic } }
-                ColumnLayout { anchors.fill: parent; anchors.margins: 18; spacing: 10; enabled: s.loaded
+                ColumnLayout { id: playerColumn; anchors.fill: parent; anchors.margins: 16; spacing: 8; enabled: s.loaded
                     RowLayout {
                         AppButton { objectName: "playButton"; text: s.playing ? qsTr("暂停") : qsTr("播放"); primary: true; tip: qsTr("空格"); onClicked: backend.togglePlay() }
                         AppButton { text: "−5s"; onClicked: backend.seek(playback.position - 5) }
@@ -706,42 +707,10 @@ ApplicationWindow {
                             WheelHandler { onWheel: function(event) { backend.wheel(event.angleDelta.y / 120, event.modifiers); event.accepted = true } }
                         }
                         Text { text: playback.time + " / " + s.total; color: Theme.muted; font.pixelSize: 12 }
-                    }
-                    RowLayout {
-                        AppButton { objectName: "audioSourceChoice"; enabled: s.activeSeparation !== "original"; text: s.source === "vocals" ? qsTr("分离人声") : qsTr("原曲"); onClicked: backend.setSource(s.source === "vocals" ? "original" : "vocals") }
-                        AppButton {
-                            id: songHarmony; objectName: "songHarmonyChoice"
-                            enabled: s.loaded && !s.songSeparationBusy
-                            text: s.songSeparationBusy ? qsTr("和声分离 · 处理中") : (s.harmonySeparated ? qsTr("和声分离：开") : qsTr("和声分离：关"))
-                            onClicked: backend.setSongHarmony(!s.harmonySeparated)
-                        }
-                        AppButton {
-                            id: exportButton; objectName: "stemExportButton"
-                            text: s.exportingStem ? qsTr("正在导出…") : qsTr("导出音轨")
-                            enabled: s.loaded && s.activeSeparation !== "original" && !s.exportingStem
-                            primary: stemOptions.visible
-                            onClicked: stemTracks = stemTracks.length ? [] : backend.stemExportOptions()
-                        }
+                        Rectangle { implicitWidth: 1; implicitHeight: 22; color: Theme.line }
                         AppButton { objectName: "loopButton"; text: s.loop ? qsTr("循环中") : qsTr("循环"); primary: s.loop; onClicked: { if (!loopEditor) { backend.prepareLoop(); focusLoop() } loopEditor = !loopEditor } }
-                        Item { Layout.fillWidth: true }
-                        AppButton { objectName: "muteButton"; text: s.muted ? qsTr("静音") : qsTr("音量"); onClicked: backend.toggleMute() }
-                        TrackSlider { objectName: "volumeBar"; Layout.preferredWidth: 110; from: 0; to: 1; value: s.muted ? 0 : s.volume; onMoved: backend.setVolume(value); onPressedChanged: if (!pressed) backend.flushVolume() }
-                        Text { text: s.muted ? "0%" : Math.round(s.volume * 100) + "%"; color: Theme.muted; font.pixelSize: 11; Layout.preferredWidth: 32 }
-                    }
-                    RowLayout {
-                        id: stemOptions; objectName: "stemExportOptions"
-                        visible: s.loaded && stemTracks.length > 0
-                        Repeater {
-                            model: stemTracks
-                            delegate: AppButton {
-                                required property string modelData
-                                objectName: "export-" + modelData
-                                text: stemLabels[modelData]
-                                enabled: !s.exportingStem
-                                onClicked: Qt.callLater(win.saveStem, modelData)
-                            }
-                        }
-                        Item { Layout.fillWidth: true }
+                        Rectangle { implicitWidth: 1; implicitHeight: 22; color: Theme.line }
+                        AppButton { objectName: "trackButton"; text: qsTr("音轨"); primary: win.trackEditor; tip: qsTr("各轨独立音量/静音，可同时混音播放"); onClicked: win.trackEditor = !win.trackEditor }
                     }
                     ColumnLayout {
                         visible: loopEditor && s.loaded; Layout.fillWidth: true; spacing: 4
@@ -763,6 +732,7 @@ ApplicationWindow {
                             second.handle: Rectangle { objectName: "loopEndHandle"; x: loopRange.leftPadding + loopRange.second.visualPosition*(loopRange.availableWidth-width); y: loopRange.topPadding+loopRange.availableHeight/2-height/2; width: 17; height: 22; radius: 6; color: Theme.accent; Text { anchors.centerIn: parent; text: "B"; font.pixelSize: 10; color: Theme.dark ? "#10263e" : "white" } }
                         }
                     }
+                    TrackBar { objectName: "trackBar"; Layout.fillWidth: true; s: win.s; visible: win.trackEditor && s.loaded }
                 }
             }
         }
@@ -942,6 +912,6 @@ ApplicationWindow {
     Connections {
         target: backend
         function onLibraryChanged() { songContext.close(); clearSongSelection() }
-        function onContentChanged() { stemTracks=[]; Qt.callLater(function() { if (s.loaded) focusLoop() }) }
+        function onContentChanged() { Qt.callLater(function() { if (s.loaded) focusLoop() }) }
     }
 }

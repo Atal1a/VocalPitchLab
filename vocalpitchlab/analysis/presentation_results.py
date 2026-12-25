@@ -66,21 +66,8 @@ def prepare(song, *, audio_digests=None):
                      curves=signatures, game=digest_file(raw) if has_game else None,
                      fallback=current_settings() if not has_game else None, duration=song['duration'], settings=RECONCILE_SETTINGS)
 
-    original = Path(song['audio']['original'])
-    beats_signature = dict(version=BEATS_VERSION, audio=digest_file(original), duration=round(float(song['duration']), 4))
-    if song.get('rebuild'):
-        beats_signature['rebuild'] = song['rebuild']
-
-    def beats(folder):
-        from vocalpitchlab.analysis.beat_grid import detect
-        result = detect(original, song['duration'])
-        np.savez_compressed(folder/'beats.npz', time=np.zeros(0, float) if result is None else result['time'],
-                            accent=np.zeros(0, float) if result is None else result['accent'])
-        atomic_json(folder/'tempo.json', dict(version=BEATS_VERSION, bpm=0. if result is None else result['bpm']))
-        return dict(beats=folder/'beats.npz', tempo=folder/'tempo.json')
-
+    beats_value, beat_meta = prepare_beats(song)
     # Cascade on the beats key so a BEATS_VERSION bump cannot be swallowed here.
-    beat_paths, beat_meta = stage('beats', beats_signature, beats)
     signature['beats'] = beat_meta['key']
 
     def build(folder):
@@ -140,7 +127,7 @@ def prepare(song, *, audio_digests=None):
                 settings=RECONCILE_SETTINGS, fallback_settings=current_settings() if not has_game else None,
                 primary=key, notes=str(paths['notes']), evidence=str(paths['evidence']), loudness=str(levels['loudness']),
                 gain=json.loads(levels['gain'].read_text(encoding='utf-8'))['gain'],
-                beats=dict(beats=str(beat_paths['beats']), tempo=str(beat_paths['tempo'])),
+                beats=beats_value,
                 game_available=has_game, cache=dict(beats=beat_meta, presentation=meta, loudness=loud_meta))
 
 
@@ -165,6 +152,25 @@ def load(value):
     if not all(a['end']<=b['start']+1e-7 for a,b in zip(notes,notes[1:])):
         raise ValueError('Overlapping presentation notes')
     return notes, evidence, loudness
+
+
+def prepare_beats(song):
+    """Cache the shared beat grid from the original recording once per song."""
+    original = Path(song['audio']['original'])
+    beats_signature = dict(version=BEATS_VERSION, audio=digest_file(original), duration=round(float(song['duration']), 4))
+    if song.get('rebuild'):
+        beats_signature['rebuild'] = song['rebuild']
+
+    def beats(folder):
+        from vocalpitchlab.analysis.beat_grid import detect
+        result = detect(original, song['duration'])
+        np.savez_compressed(folder/'beats.npz', time=np.zeros(0, float) if result is None else result['time'],
+                            accent=np.zeros(0, float) if result is None else result['accent'])
+        atomic_json(folder/'tempo.json', dict(version=BEATS_VERSION, bpm=0. if result is None else result['bpm']))
+        return dict(beats=folder/'beats.npz', tempo=folder/'tempo.json')
+
+    beat_paths, beat_meta = stage('beats', beats_signature, beats)
+    return dict(beats=str(beat_paths['beats']), tempo=str(beat_paths['tempo'])), beat_meta
 
 
 def load_beats(value):

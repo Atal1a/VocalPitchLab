@@ -110,7 +110,7 @@ def prepare_stems(source, separation, progress, recording, device, resource, cac
 def analyze(source, separation='mel_bs', progress=None, *, recording=None, stems_only=False, stems_ready=None,
             segment_progress=None, curve_ready=None, vocals_ready=None, expected_signature=None, rebuild=0):
     from vocalpitchlab.analysis.pipeline_timing import Timeline
-    from vocalpitchlab.runtime.resource_policy import device as select_device, clear, overlap_game, hardware, limit_analysis_threads
+    from vocalpitchlab.runtime.resource_policy import device as select_device, clear, hardware, limit_analysis_threads
     import torch
 
     if separation not in SEPARATION_MODES or (stems_only and separation == 'original'):
@@ -155,63 +155,73 @@ def analyze(source, separation='mel_bs', progress=None, *, recording=None, stems
         metrics['timing'] = timeline.report()
         return song
 
-    vocals = Path(song['audio']['vocals'])
-    duration = song['duration']
+    original = Path(song['audio']['original'])
+    melody = Path(song['audio']['vocals'])
+    full = Path(song['full_vocals']) if song.get('full_vocals') else None
+    if rebuild:song['rebuild'] = rebuild
+
+    def derived(name, sources, signature):
+        def build(folder):
+            from vocalpitchlab.audio.stem_export import export_wav
+            target = folder/(name+'.wav')
+            export_wav(target, sources)
+            return dict(audio=target)
+        return cached(name, signature, build)['audio']
+
+    track_audio = {'melody': (melody, vocal_key)}
+    if separation == 'mel_bs' and full is not None:
+        harmony = derived('harmony', (full, melody),
+                          dict(version='tracks-v1', full=metrics['vocals']['content']['audio'],
+                               lead=metrics['lead']['content']['audio']))
+        instrumental = derived('instrumental', (original, full),
+                               dict(version='tracks-v1', original=metrics['decode']['content']['audio'],
+                                    full=metrics['vocals']['content']['audio']))
+        track_audio['harmony'] = (harmony, metrics['harmony']['content']['audio'])
+        track_audio['instrumental'] = (instrumental, metrics['instrumental']['content']['audio'])
+    elif separation in ('mel_roformer', 'htdemucs'):
+        instrumental = derived('instrumental', (original, melody),
+                               dict(version='tracks-v1', original=metrics['decode']['content']['audio'],
+                                    vocals=metrics['vocals']['content']['audio']))
+        track_audio['instrumental'] = (instrumental, metrics['instrumental']['content']['audio'])
+    elif separation == 'bs_only':
+        instrumental = derived('instrumental', (original, melody),
+                               dict(version='tracks-v1', original=metrics['decode']['content']['audio'],
+                                    lead=metrics['lead']['content']['audio']))
+        track_audio['instrumental'] = (instrumental, metrics['instrumental']['content']['audio'])
+
     from vocalpitchlab.audio.audio_io import pitch_samples, track, write_track
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event, Lock
-    cancel_game=Event()
-    show_game=Event()
-    mono = None
-    audio_lock = Lock()
 
-    def mono_audio():
-        # GAME and CREPE can start together. Read only on a cache miss and downmix once.
-        nonlocal mono
-        with audio_lock:
-            if mono is None:
-                audio, sr = sf.read(vocals, dtype='float32', always_2d=True)
-                mono = audio.mean(axis=1), sr
-            return mono
+    song['tracks'] = {}
+    order = [name for name in ('melody', 'harmony', 'instrumental') if name in track_audio]
+    for number, track_id in enumerate(order):
+        audio_path, audio_key = track_audio[track_id]
+        state = song['tracks'][track_id] = dict(id=track_id, audio=str(audio_path), audio_sha256=audio_key,
+                                                curves={}, stage_cache={}, notes=None, presentation=None,
+                                                status='curves', error=None)
+        def track_cached(name, signature, build):
+            if rebuild:signature = dict(signature, rebuild=rebuild)
+            with timeline.span(name):paths, meta = stage(name, signature, build)
+            state['stage_cache'][name] = meta
+            return paths
 
-    def game_progress(**event):
-        if show_game.is_set():
-            segment_progress(**event)
-    from vocalpitchlab.analysis.game_notes import GameNotes, VERSION, REFINEMENT_VERSION
-    def game(folder):
-        audio, sr = mono_audio()
-        chunks = SegmentProgress(90, 96, game_progress) if segment_progress else None
-        notes = GameNotes().transcribe(audio, sr, cancel_event=cancel_game, progress=chunks)
-        if not all(0 <= n['start'] < n['end'] <= duration+.001 for n in notes) or not all(a['end'] <= b['start'] for a,b in zip(notes, notes[1:])):
-            raise ValueError('Invalid GAME note events')
-        atomic_json(folder/'game.json', dict(version=VERSION, notes=notes))
-        return dict(notes=folder/'game.json')
-    def run_game():
-        return cached('game', dict(input=vocal_key, version=VERSION), game)['notes']
+        @cache
+        def pitch_audio():
+            # Both pitch stages use the same 16 kHz signal. Cache hits need no file read.
+            audio, sr = sf.read(audio_path, dtype='float32', always_2d=True)
+            return pitch_samples(audio.mean(axis=1), sr)
 
-    @cache
-    def pitch_audio():
-        # Both pitch stages use the same 16 kHz signal. Cache hits need no file read.
-        return pitch_samples(*mono_audio())
-
-    parallel=overlap_game(device,duration)
-    metrics['game_overlapped']=parallel
-    executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix='vpl-notes') if parallel else None
-    game_future=executor.submit(run_game) if executor else None
-    try:
-        progress(60, '识别人声音高')
         def crepe(folder):
             chunks = SegmentProgress(60, 78, segment_progress) if segment_progress else None
             write_track(folder/'full.csv', track(pitch_audio(), 16000, 'full', device, progress=chunks, edge_file=folder/'edges.npz'))
             return dict(curve=folder/'full.csv', edges=folder/'edges.npz')
-        crepe_files = cached('crepe-full', dict(input=vocal_key, version='full-hop10ms-edges-v2', resource=resource), crepe)
-        full_curve = crepe_files['curve']
-        if not metrics['crepe-full']['hit']:
-            clear()
-        progress(78, '整理连续音高')
+
+        progress(60+round(20*number/max(1,len(order))), '识别人声音高')
+        crepe_files = track_cached('crepe-full', dict(input=audio_key, version='full-hop10ms-edges-v2', resource=resource), crepe)
+        progress(70+round(10*number/max(1,len(order))), '整理连续音高')
+
         def rmvpe(folder):
-            from vocalpitchlab.audio.rmvpe_adapter import PitchEstimator
             from vocalpitchlab.analysis.pitch_models import continuous_pitch, extend_pitch_range
+            from vocalpitchlab.audio.rmvpe_adapter import PitchEstimator
             chunks = SegmentProgress(78, 90, segment_progress) if segment_progress else None
             raw, salience, rms = PitchEstimator(device).track(pitch_audio(), 16000, return_salience=True, progress=chunks)
             pitch, score = continuous_pitch(salience, rms, raw[4])
@@ -220,46 +230,33 @@ def analyze(source, separation='mel_bs', progress=None, *, recording=None, stems
             write_track(folder/'rmvpe.csv', raw)
             write_track(folder/'tracked.csv', (raw[0], pitch.copy(), pitch, score, np.isfinite(pitch)))
             return dict(raw=folder/'rmvpe.csv', tracked=folder/'tracked.csv')
-        curves = cached('rmvpe', dict(input=vocal_key, version='rmvpe-continuous-v2',
-                                      edges=metrics['crepe-full']['content']['edges'], resource=resource), rmvpe)
+
+        curves = track_cached('rmvpe', dict(input=audio_key, version='rmvpe-continuous-v2',
+                                            edges=state['stage_cache']['crepe-full']['content']['edges'], resource=resource), rmvpe)
         pitch_audio.cache_clear()
-        song.update(result_format=2, review_windows=[],
-                    curves=dict(crepe_full=str(full_curve), rmvpe_vocals=str(curves['raw']), rmvpe_tracked=str(curves['tracked'])))
-        song['algorithm']['display_pitch'] = 'rmvpe_tracked'
-        if curve_ready is not None:
-            # GAME may still be updating stage_cache. Only publish the committed curves and their playback inputs.
-            curve_ready(dict(name=song['name'], source=song['source'], duration=duration,
-                             audio=song['audio'].copy(), algorithm=song['algorithm'].copy(), curves=song['curves'].copy()))
-        if not metrics['rmvpe']['hit']:
+        state['curves'] = dict(crepe_full=str(crepe_files['curve']), rmvpe_vocals=str(curves['raw']),
+                               rmvpe_tracked=str(curves['tracked']))
+        if track_id == 'melody':
+            song['curves'] = state['curves']
+            metrics.update(state['stage_cache'])
+            song['algorithm']['display_pitch'] = 'rmvpe_tracked'
+            if curve_ready is not None:
+                curve_ready(dict(name=song['name'], source=song['source'], duration=song['duration'],
+                                 audio=song['audio'].copy(), algorithm=song['algorithm'].copy(), curves=song['curves'].copy()))
+        if not state['stage_cache']['rmvpe']['hit']:
             clear()
-        # Only the foreground stage can update the UI while GAME runs concurrently.
-        progress(90, '识别音符边界')
-        show_game.set()
-    except BaseException:
-        cancel_game.set()
-        raise
-    finally:
-        if executor:executor.shutdown(wait=True,cancel_futures=True)
-    try:
-        song['game_notes'] = str(game_future.result() if game_future else run_game())
-        song['game_notes_version'] = VERSION
-    except Exception as error:
-        metrics['game_error'] = type(error).__name__ + ': ' + str(error)
-        # The future retains the failing model and audio through its traceback.
-        game_future = None
-        progress(95, '音符模型暂不可用，使用连续曲线整理音符')
-    mono = None
-    if 'game_error' in metrics or not metrics['game']['hit']:
-        clear()
-    progress(96, '整理主要音符')
-    from vocalpitchlab.analysis.presentation_results import prepare
-    if rebuild:song['rebuild'] = rebuild
-    with timeline.span('presentation'):
-        song['presentation'] = prepare(song, audio_digests=(vocal_key, metrics['decode']['content']['audio']))
-    song['main_notes'] = song['presentation']['notes']
-    song['algorithm']['note_events'] = (VERSION if song.get('game_notes') else 'curve-fallback')+'+'+REFINEMENT_VERSION
+
+    from vocalpitchlab.analysis.presentation_results import prepare_beats
+    progress(90, '检测曲速与节拍')
+    with timeline.span('beats'):
+        song['beats'], beat_meta = prepare_beats(song)
+    metrics['beats'] = beat_meta
+    song['result_format'] = 3
+    song['review_windows'] = []
     if device == 'cuda':
         metrics['cuda_peak_allocated_mib'] = torch.cuda.max_memory_allocated()/2**20
         metrics['cuda_peak_reserved_mib'] = torch.cuda.max_memory_reserved()/2**20
-    metrics['timing']=timeline.report()
+    metrics['timing'] = timeline.report()
+    song['stage_cache'] = metrics
+    progress(96, '音高曲线已就绪')
     return song
