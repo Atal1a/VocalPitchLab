@@ -268,8 +268,10 @@ class PlotLayers:
         width = QFontMetrics(font).horizontalAdvance(text) + 2
         def draw(p):
             p.setFont(font); p.setPen(QColor('#60aaff' if b.dark else '#0071e3'))
-            p.drawText(QRectF(0, 0, width, 26), Qt.AlignmentFlag.AlignVCenter, text)
-        self._part('notes_hint', (text, b.dark, self.dpr), lambda: self._image(width, 26, draw), self.owner, 10, 12).setZ(8)
+            p.drawText(QRectF(0, 0, width, 26),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, text)
+        self._part('notes_hint', (text, b.dark, self.dpr), lambda: self._image(width, 26, draw),
+                   self.owner, self.owner.width()-width+12, -12).setZ(8)
 
     def sync(self):
         started = time.perf_counter();owner = self.owner;b = owner._controller
