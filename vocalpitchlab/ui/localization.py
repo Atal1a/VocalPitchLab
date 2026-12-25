@@ -293,7 +293,7 @@ ENGLISH = {
     '重试提取': 'Retry notes',
     '正在提取音符…': 'Extracting notes…',
     '各轨独立音量/静音，可同时混音播放': 'Each track has independent volume/mute; all tracks play together',
-    '点击各轨「提取音符」手动提取并显示主音（音符块）': 'Click “Extract notes” on a track to extract and show its main notes',
+    '点击底部「音轨」→「提取音符」可显示主音': 'Click “Tracks” → “Extract notes” at the bottom to show the main notes',
     '提取中…': 'Extracting…',
     '提取失败': 'Extraction failed',
     '音符已就绪': 'Notes ready',

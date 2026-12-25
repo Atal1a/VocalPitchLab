@@ -1333,6 +1333,12 @@ class Controller(QObject):
         dark, light = TRACK_COLORS.get(track_id, ('#8bc4ff', '#175b9f'))
         return dark if self.dark else light
 
+    def tracks_need_notes(self):
+        return any(state.get('available') and state.get('curves')
+                   and not (state.get('notes_path') and state.get('presentation'))
+                   and not state.get('notes_busy') and not state.get('notes_error')
+                   for state in self.track_states.values())
+
     def track_rows(self):
         rows = []
         for track_id in TRACK_KEYS:

@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtQuick import QQuickItem, QSGSimpleTextureNode, QSGTexture
 
 from vocalpitchlab.ui.localization import localized
@@ -100,7 +100,7 @@ class PlotLayers:
 
     def hide(self, release=False):
         self.active = False;self.root.setVisible(False)
-        for name in ['keyboard', 'readout']:
+        for name in ['keyboard', 'readout', 'notes_hint']:
             if name in self.parts:self.parts[name][-1].setVisible(False)
         if release:
             self._drop(self.tiles);self._drop(self.highlights);self._drop(self.parts)
@@ -259,6 +259,26 @@ class PlotLayers:
         self.tiles.clear();self.highlights.clear();self.images.clear()
         self.key = self.background_key = None;self.sources = None
 
+    def _sync_notes_hint(self, b):
+        if not (getattr(b, 'tracks_need_notes', None) and b.tracks_need_notes()):
+            if 'notes_hint' in self.parts: self.parts['notes_hint'][-1].setVisible(False)
+            return 0
+        text = localized(b.settings.get('language'), '点击底部「音轨」→「提取音符」可显示主音')
+        font = QFont('Microsoft YaHei'); font.setPixelSize(11)
+        width = QFontMetrics(font).horizontalAdvance(text) + 20
+        def draw(p):
+            p.setPen(QPen(QColor('#4b5665' if b.dark else '#d4dee8'), .8))
+            p.setBrush(QColor('#ed29333f' if b.dark else '#f4f4f8fc'))
+            p.drawRoundedRect(QRectF(.5, .5, width-1, 25), 8, 8)
+            p.setFont(font); p.setPen(QColor('#60aaff' if b.dark else '#0071e3'))
+            p.drawText(QRectF(10, 0, width-20, 26), Qt.AlignmentFlag.AlignVCenter, text)
+        self._part('notes_hint', (text, b.dark, self.dpr), lambda: self._image(width, 26, draw), self.owner, 10, 12).setZ(5)
+        return width
+
+    def _readout_x(self, x, t, width, hint_width):
+        low = max(self.x0, 18 + hint_width) if hint_width else self.x0
+        return min(self.x0 + self.w - width, max(low, x(t) - width/2))
+
     def sync(self):
         started = time.perf_counter();owner = self.owner;b = owner._controller
         if not b or not b.song or owner.window() is None:
@@ -352,12 +372,13 @@ class PlotLayers:
             item.source = QRectF(0,0,item.width()*self.dpr,3*self.dpr)
             item.setClip(True)
         elif 'guide' in self.parts:self.parts['guide'][-1].setVisible(False)
+        hint_width = self._sync_notes_hint(b)
         playback = b.playback;labels = []
         if b.settings['liveNotes']:labels.append((localized(b.settings.get('language'), '主音'),playback['mainNote'],''))
         if b.settings['liveCurve']:
             parts = playback['pitch'].split(' ',1);labels.append((localized(b.settings.get('language'), '曲线'),parts[0],parts[1] if len(parts)>1 else ''))
         if labels:
-            width = 116*len(labels);bx = max(self.x0,min(x(b.t)-width/2,self.x0+self.w-width))
+            width = 116*len(labels);bx = self._readout_x(x, b.t, width, hint_width)
             self._part('readout',(tuple(labels),b.dark,self.dpr),lambda:self._readout(labels),owner,bx-1,max(2,self.y0-56)-1).setZ(5)
         elif 'readout' in self.parts:self.parts['readout'][-1].setVisible(False)
         self.last_sync_ms = (time.perf_counter()-started)*1000
@@ -498,12 +519,13 @@ class PlotLayers:
             item.setClip(True)
         elif 'guide' in self.parts:
             self.parts['guide'][-1].setVisible(False)
+        hint_width = self._sync_notes_hint(b)
         playback = b.playback;labels = []
         if b.settings['liveNotes']:labels.append((localized(b.settings.get('language'), '主音'), playback['mainNote'], ''))
         if b.settings['liveCurve']:
             parts = playback['pitch'].split(' ', 1);labels.append((localized(b.settings.get('language'), '曲线'), parts[0], parts[1] if len(parts) > 1 else ''))
         if labels:
-            width = 116*len(labels);bx = max(self.x0, min(x(b.t)-width/2, self.x0+self.w-width))
+            width = 116*len(labels);bx = self._readout_x(x, b.t, width, hint_width)
             self._part('readout', (tuple(labels), b.dark, self.dpr), lambda: self._readout(labels), owner, bx-1, max(2, self.y0-56)-1).setZ(5)
         elif 'readout' in self.parts:
             self.parts['readout'][-1].setVisible(False)

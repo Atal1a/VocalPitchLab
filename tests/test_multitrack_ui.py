@@ -109,6 +109,7 @@ class MultiTrackUITests(unittest.TestCase):
         self.assertTrue(melody['active'] and melody['visible'])
         self.assertFalse(harmony['visible'] or inst['visible'])
         self.assertTrue(all(row['needsNotes'] for row in state['tracks']))
+        self.assertTrue(c.tracks_need_notes())
         self.assertEqual(melody['color'], TRACK_COLORS['melody'][0 if c.dark else 1])
         self.assertEqual(len(c.plot_tracks()), 1)
         self.assertEqual(c.plot_tracks()[0]['id'], 'melody')
@@ -333,6 +334,8 @@ class MultiTrackUITests(unittest.TestCase):
             QTest.qWait(50)
             layers = view.layers
             self.assertTrue(layers.active)
+            self.assertIn('notes_hint', layers.parts)
+            self.assertTrue(layers.parts['notes_hint'][-1].isVisible())
             self.assertEqual({key[0] for key in layers.track_tiles}, {'melody', 'harmony'})
             builds = layers.tile_builds
             c.toggleTrackVisible('harmony')
@@ -404,15 +407,6 @@ class MultiTrackUITests(unittest.TestCase):
         self.addCleanup(engine.deleteLater)
         window = engine.rootObjects()[0]
         self.addCleanup(window.close)
-        bar = window.findChild(QObject, 'trackBar')
-        self.assertIsNotNone(bar)
-        self.assertFalse(bar.isVisible())
-        button = window.findChild(QObject, 'trackButton')
-        self.assertIsNotNone(button)
-        position = button.mapToScene(button.boundingRect().center()).toPoint()
-        QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=position)
-        QTest.qWait(30)
-        self.assertTrue(bar.isVisible())
         def visual_find(item, name):
             if item.objectName() == name:
                 return item
@@ -424,14 +418,20 @@ class MultiTrackUITests(unittest.TestCase):
             return None
 
         content = window.contentItem()
+        bar = window.findChild(QObject, 'trackBar')
+        self.assertIsNotNone(bar)
+        self.assertFalse(bar.isVisible())
+        button = window.findChild(QObject, 'trackButton')
+        self.assertIsNotNone(button)
+        position = button.mapToScene(button.boundingRect().center()).toPoint()
+        QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=position)
+        QTest.qWait(30)
+        self.assertTrue(bar.isVisible())
         self.assertIsNotNone(visual_find(content, 'trackVisible-harmony'))
         self.assertIsNotNone(visual_find(content, 'extractNotes-melody'))
         self.assertIsNotNone(visual_find(content, 'trackVolume-harmony'))
         self.assertIsNotNone(visual_find(content, 'trackMute-melody'))
         self.assertIsNotNone(visual_find(content, 'exportTrack-harmony'))
-        hint = visual_find(content, 'trackNotesHint')
-        self.assertIsNotNone(hint)
-        self.assertTrue(hint.isVisible())
         self.assertIsNone(visual_find(content, 'audioSourceChoice'))
         self.assertIsNone(visual_find(content, 'stemExportButton'))
         self.assertIsNone(visual_find(content, 'volumeBar'))

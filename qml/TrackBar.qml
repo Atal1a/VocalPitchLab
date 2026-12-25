@@ -7,8 +7,6 @@ ColumnLayout {
     id: root
     property var s
     readonly property var tracks: s ? (s.tracks || []) : []
-    readonly property bool needsNotesHint: tracks.some(row => row.available !== false && row.needsNotes === true
-                                                               && row.notesBusy !== true && !(row.notesError || "").length)
     spacing: 4
 
     FileDialog {
@@ -26,13 +24,6 @@ ColumnLayout {
             trackExportDialog.selectedFile = file
             trackExportDialog.open()
         }
-    }
-
-    Text {
-        objectName: "trackNotesHint"; visible: root.needsNotesHint
-        Layout.fillWidth: true; Layout.leftMargin: 4
-        text: qsTr("点击各轨「提取音符」手动提取并显示主音（音符块）")
-        color: Theme.muted; font.pixelSize: 11; elide: Text.ElideRight
     }
 
     Repeater {
