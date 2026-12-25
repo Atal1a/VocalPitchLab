@@ -21,7 +21,8 @@ def run_jobs():
             job_id=request['id']
             separation=request.get('separation','mel_bs')
             execute(request['source'],request['result_file'],True,separation,recording=request.get('recording'),
-                    stems_only=request.get('stems_only',False),job_id=job_id,expected_signature=request.get('signature'))
+                    stems_only=request.get('stems_only',False),job_id=job_id,expected_signature=request.get('signature'),
+                    rebuild=request.get('rebuild',0))
         except (NoAudioTrack, QueuedFileChanged) as error:
             # Input checks fail before inference starts.
             print('VPL_JOB_DONE '+json.dumps(dict(id=job_id,code=1,error=str(error),reusable=True)),flush=True)

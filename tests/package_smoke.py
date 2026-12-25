@@ -43,7 +43,7 @@ try:
  b.enqueue(sample_audio)
  until(lambda: b.data['jobs'] and b.data['jobs'][-1]['state'] in ['complete','failed','error'],240)
  assert b.data['jobs'][-1]['state']=='complete',b.data['jobs'][-1]
- assert b.song and b.song.get('game_notes'),b.song
+ assert b.song and b.song.get('tracks') and not b.song.get('main_notes'),b.song
  for theme in ['light','dark']:
   b.setting('theme',theme)
   for _ in range(20):
@@ -53,16 +53,18 @@ try:
   snapshot.save(str(data/('preview-'+theme+'.png')))
  print('PASS real queued separation, pitch and GAME through relocated worker',flush=True)
  b.muted=True;b.apply_audio();b.setSource('original');b.togglePlay();QTest.qWait(1200);assert b.player.position()>200
- b.setSource('vocals');QTest.qWait(800);assert b.vocal_player.position()>200 and b.vocal_player.error().value==0
- b.togglePlay();print('PASS original/vocal playback',flush=True)
- b.setSongHarmony(False)
- until(lambda: b.song.get('algorithm',{}).get('separation')=='mel_roformer',240)
+ b.setSource('vocals');QTest.qWait(800);assert any(p.position()>200 and p.error().value==0 for p in b.mix_players.values())
+ b.togglePlay();print('PASS original/multi-track mix playback',flush=True)
+ assert {track['id'] for track in b.song['tracks']}=={'melody','harmony','instrumental'},b.song['tracks']
  b.seek(1.0);b.togglePlay();QTest.qWait(600)
- before=b.player.position();b.setSongHarmony(True);QTest.qWait(700)
- assert b.song.get('algorithm',{}).get('separation')=='mel_bs'
+ before=b.player.position();b.toggleTrackVisible('harmony');b.setActiveTrack('harmony');b.toggleTrackMute('instrumental');QTest.qWait(400)
+ assert b.active_track=='harmony' and 'harmony' in b.visible_tracks
  assert b.player.position()>before and b.state['playing']
- assert b.vocal_player.error().value==0 and b.vocal_player.position()>200
- b.togglePlay();print('PASS harmony off/on and uninterrupted transport',flush=True)
+ assert len(b.mix_players)==3 and b.mix_outputs['instrumental'].isMuted()
+ b.extractTrackNotes('harmony')
+ until(lambda: b.song['tracks']['harmony'].get('notes'),120)
+ b.toggleTrackVisible('harmony');b.setActiveTrack('melody');b.togglePlay()
+ print('PASS multi-track mix, visibility and lazy notes',flush=True)
  song=data/'song.json';song.write_text(json.dumps(b.song,ensure_ascii=False),encoding='utf-8')
  b.setSpan(3);b.adjustView('center',2);b.adjustView('width',2);b.toggleOverview();b.toggleOverview()
  b.setPianoVolume(.01);b.previewPiano(60);QTest.qWait(500);assert b.piano is not None

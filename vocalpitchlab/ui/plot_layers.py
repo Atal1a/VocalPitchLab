@@ -3,11 +3,13 @@ from collections import OrderedDict
 import math
 import time
 
+import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtQuick import QQuickItem, QSGSimpleTextureNode, QSGTexture
 
 from vocalpitchlab.ui.localization import localized
+from vocalpitchlab.ui.plot_support import beat_period, grid_ticks
 
 
 class RasterLayer(QQuickItem):
@@ -81,6 +83,11 @@ class PlotLayers:
         self.last_sync_ms = 0.
         self.sync_ms = []
         self.curve_key = None
+        self.track_tiles = {}
+        self.track_keys = {}
+        self.track_images = {}
+        self.track_series = {}
+        self.track_song = None
 
     @staticmethod
     def retire(item):
@@ -93,11 +100,15 @@ class PlotLayers:
 
     def hide(self, release=False):
         self.active = False;self.root.setVisible(False)
-        for name in ['keyboard', 'readout']:
+        for name in ['keyboard', 'readout', 'notes_hint']:
             if name in self.parts:self.parts[name][-1].setVisible(False)
         if release:
             self._drop(self.tiles);self._drop(self.highlights);self._drop(self.parts)
-            self.images.clear();self.key = self.background_key = None;self.sources = None
+            self._drop(self.track_tiles);self.track_tiles.clear();self.track_keys.clear()
+            for cache in self.track_images.values():cache.clear()
+            self.track_images.clear();self.track_series.clear()
+            self.track_song = None;self.key = self.background_key = None;self.sources = None
+            self.images.clear()
 
     def _image(self, width, height, draw):
         image = QImage(max(1,math.ceil(width*self.dpr)),max(1,math.ceil(height*self.dpr)),QImage.Format.Format_ARGB32_Premultiplied)
@@ -232,9 +243,45 @@ class PlotLayers:
                     p.setPen(QPen(QColor('#46505c' if b.dark else '#dae2eb'),.7));p.drawLine(QPointF(cx-12,10),QPointF(cx-12,38))
         return self._image(box_w+2,50,draw)
 
+    def _multi(self):
+        b = self.owner._controller
+        return bool(b and hasattr(b, 'plot_tracks') and getattr(b, 'track_states', None)
+                    and isinstance(getattr(b, 'song', None), dict) and b.song.get('tracks'))
+
+    def _clear_multi(self):
+        for key in list(self.track_tiles):
+            self.retire(self.track_tiles.pop(key)[-1])
+        for cache in self.track_images.values():cache.clear()
+        self.track_images.clear();self.track_keys.clear();self.track_series.clear();self.track_song = None
+
+    def _clear_legacy(self):
+        self._drop(self.tiles);self._drop(self.highlights)
+        self.tiles.clear();self.highlights.clear();self.images.clear()
+        self.key = self.background_key = None;self.sources = None
+
+    def _sync_notes_hint(self, b):
+        if not (getattr(b, 'tracks_need_notes', None) and b.tracks_need_notes()):
+            if 'notes_hint' in self.parts: self.parts['notes_hint'][-1].setVisible(False)
+            return
+        text = localized(b.settings.get('language'), '点击底部「音轨」→「提取音符」可显示主音')
+        font = QFont('Microsoft YaHei'); font.setPixelSize(11)
+        width = QFontMetrics(font).horizontalAdvance(text) + 2
+        def draw(p):
+            p.setFont(font); p.setPen(QColor('#60aaff' if b.dark else '#0071e3'))
+            p.drawText(QRectF(0, 0, width, 26),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, text)
+        self._part('notes_hint', (text, b.dark, self.dpr), lambda: self._image(width, 26, draw),
+                   self.owner, self.owner.width()-width+12, -12).setZ(8)
+
     def sync(self):
         started = time.perf_counter();owner = self.owner;b = owner._controller
-        if not b or not b.song or not b.series or owner.window() is None:
+        if not b or not b.song or owner.window() is None:
+            self.hide(release=not b or not b.song);return False
+        if self._multi():
+            return self.sync_multi(started)
+        if self.track_tiles or self.track_song is not None:
+            self._clear_multi();self._drop(self.parts);self.parts.clear()
+        if not b.series:
             self.hide(release=not b or not b.song);return False
         self.x0,self.y0,self.w,self.h = owner.geometry_values()
         self.dpr = owner.window().devicePixelRatio()
@@ -319,6 +366,7 @@ class PlotLayers:
             item.source = QRectF(0,0,item.width()*self.dpr,3*self.dpr)
             item.setClip(True)
         elif 'guide' in self.parts:self.parts['guide'][-1].setVisible(False)
+        self._sync_notes_hint(b)
         playback = b.playback;labels = []
         if b.settings['liveNotes']:labels.append((localized(b.settings.get('language'), '主音'),playback['mainNote'],''))
         if b.settings['liveCurve']:
@@ -334,17 +382,170 @@ class PlotLayers:
         if len(self.tile_build_ms)>256:del self.tile_build_ms[:128]
         return True
 
+    def _track_tile(self, track_id, layer, index):
+        def draw(p):
+            p.translate(self.BLEED-index*self.TILE, 0)
+            self._draw_track_layer(p, layer, index)
+        return self._image(self.TILE+2*self.BLEED, self.h, draw)
+
+    def _draw_track_layer(self, p, layer, index):
+        b = self.owner._controller
+        color = QColor(layer['color'])
+        px0, px1 = index*self.TILE, (index+1)*self.TILE
+        if b.show_blocks and layer['notes']:
+            nh = self.owner.block_height(self.h)
+            fill = QColor(color); fill.setAlphaF(.34)
+            p.setPen(QPen(color, .9)); p.setBrush(fill)
+            for note in layer['notes']:
+                start = note['start']*self.scale; end = note['end']*self.scale
+                if end < px0-self.BLEED or start > px1+self.BLEED:
+                    continue
+                rect = QRectF(start, (b.high-note['midi'])/(b.high-b.low)*self.h-nh/2,
+                              max(1.5, end-start), nh)
+                p.drawRoundedRect(rect, min(3., rect.height()/2), min(3., rect.height()/2))
+        if b.show_curve:
+            times, values = self.owner.curve_samples(layer['primary'], self.span, self.w, layer['series'])
+            if len(times) >= 2:
+                lo_t = (px0-self.BLEED)/self.scale; hi_t = (px1+self.BLEED)/self.scale
+                start = max(0, int(np.searchsorted(times, lo_t))-1)
+                stop = min(len(times), int(np.searchsorted(times, hi_t))+1)
+                if stop-start >= 2:
+                    pen = QPen(color, 2.1 if layer.get('active') else 1.5)
+                    pen.setCapStyle(Qt.PenCapStyle.RoundCap); pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                    p.setPen(pen); p.setBrush(Qt.BrushStyle.NoBrush)
+                    path = QPainterPath(); drawing = False
+                    scale_y = self.h/max(1e-6, b.high-b.low)
+                    for t, v in zip(times[start:stop], values[start:stop]):
+                        if not np.isfinite(v):
+                            drawing = False; continue
+                        point = QPointF(float(t)*self.scale, (b.high-float(v))*scale_y)
+                        if drawing: path.lineTo(point)
+                        else: path.moveTo(point); drawing = True
+                    p.drawPath(path)
+
+    def sync_multi(self, started=None):
+        owner = self.owner; b = owner._controller
+        if started is None:started = time.perf_counter()
+        if self.tiles or self.highlights or self.key is not None:
+            self._clear_legacy();self._drop(self.parts);self.parts.clear()
+        self.x0, self.y0, self.w, self.h = owner.geometry_values()
+        self.dpr = owner.window().devicePixelRatio()
+        visible_bytes = (math.ceil(self.w/self.TILE)+1)*(self.TILE+2*self.BLEED)*self.h*self.dpr**2*4
+        if visible_bytes > 24*1024**2 or self.h*self.dpr > 8192:
+            self.hide(); return False
+        self.active = True; self.root.setVisible(True)
+        self.root.setPosition(QPointF(self.x0, self.y0)); self.root.setWidth(self.w); self.root.setHeight(self.h)
+        left, right = b.x_range()
+        self.span = min(b.span or b.song['duration'], b.song['duration'])
+        self.scale = self.w/self.span
+        self.y = lambda value: self.y0+(b.high-value)/(b.high-b.low)*self.h
+        x = lambda t: self.x0+(t-left)*self.scale
+        context = owner.interaction_context(left, right, x, self.y, self.x0, self.y0, self.w, self.h)
+        if self.track_song is not b.song:
+            self._drop(self.parts); self._drop(self.track_tiles); self.track_tiles.clear()
+            self.track_keys.clear(); self.track_images.clear(); self.track_series.clear()
+            self.track_song = b.song; self.background_key = None; self.key = None; self.sources = None
+        layers = b.plot_tracks()
+        layer_by_id = {row['id']: row for row in layers}
+        for track_id, layer in layer_by_id.items():
+            reliability = layer.get('reliability')
+            track_key = (id(layer['series'][0]), id(layer['series'][1]), id(layer['notes']),
+                         id(layer['loudness'][0]), id(layer['loudness'][1]),
+                         id(reliability[0]) if reliability is not None else None,
+                         id(reliability[1]) if reliability is not None else None,
+                         self.span, self.w, self.h, b.low, b.high, self.dpr, b.dark,
+                         b.show_blocks, b.show_curve, layer['color'], layer['primary'])
+            if self.track_keys.get(track_id) != track_key:
+                for key in [item for item in self.track_tiles if item[0] == track_id]:
+                    self.retire(self.track_tiles.pop(key)[-1])
+                self.track_keys[track_id] = track_key
+                self.track_series[track_id] = layer
+                self.track_images[track_id] = ImageCache(limit=8*1024**2)
+        self.row_tint = context['key_pitch'] if context['key_notes'] else None
+        bg_key = (self.x0, self.y0, self.w, self.h, b.low, b.high, b.dark, self.dpr, self.row_tint, left, self.span)
+        if bg_key != self.background_key:
+            self.background_key = bg_key; owner.update()
+        first = max(0, math.floor(left*self.scale/self.TILE))
+        last = min(math.ceil(b.song['duration']*self.scale/self.TILE), math.ceil(right*self.scale/self.TILE))
+        visible_tiles = set(range(first, last))
+        source = QRectF(self.BLEED*self.dpr, 0, self.TILE*self.dpr, self.h*self.dpr)
+        for track_id, layer in layer_by_id.items():
+            cache = self.track_images[track_id]
+            for index in sorted(visible_tiles):
+                key = (track_id, index)
+                if key not in self.track_tiles:
+                    if index not in cache.images:
+                        self.tile_builds += 1
+                    image = cache.get(index, lambda index=index, tid=track_id, row=layer: self._track_tile(tid, row, index))
+                    item = RasterLayer(self.root, image, self.TILE, self.h, source)
+                    self.track_tiles[key] = (self.track_keys[track_id], item)
+                item = self.track_tiles[key][-1]
+                item.setPosition(QPointF(index*self.TILE-left*self.scale, 0))
+                item.setVisible(True); item.setOpacity(float(layer.get('opacity', 1.)))
+                item.setZ(3 if layer.get('active') else 2)
+            for key in [item for item in self.track_tiles if item[0] == track_id and item[1] not in visible_tiles]:
+                self.retire(self.track_tiles.pop(key)[-1])
+        for track_id in {item[0] for item in self.track_tiles}:
+            if track_id not in layer_by_id:
+                for key in [item for item in self.track_tiles if item[0] == track_id]:
+                    self.track_tiles[key][-1].setVisible(False)
+        pitches = [context['highlighted_pitch']]
+        if b.preview_note is not None and time.monotonic() < b.preview_until:
+            pitches.append(b.preview_note)
+        self._part('keyboard', (bg_key, tuple(pitches)), lambda: self._keyboard(pitches), owner, 0, self.y0).setZ(4)
+        self._sync_grid(left, right, bg_key)
+        self._sync_loop(b, left, bg_key)
+        color = '#60aaff' if b.dark else '#0071e3'
+        self._part('cursor', (color, self.h, self.dpr), lambda: self._line_image(color, 1.3, self.h),
+                   x=(b.t-left)*self.scale-1.5).setZ(7)
+        guide = context['hovered'] or (min(context['key_notes'], key=lambda n: n['start']) if context['key_notes'] else None)
+        if guide:
+            color = QColor('#77b8ff' if b.dark else '#318ce8')
+            if context['key_pitch'] is not None:color.setAlpha(100)
+            def draw_guide(p):
+                pen = QPen(color, .8 if context['key_pitch'] is not None else 1);pen.setStyle(Qt.PenStyle.DashLine);p.setPen(pen)
+                p.drawLine(QPointF(0, 1.5), QPointF(self.w, 1.5))
+            item = self._part('guide', (bg_key, color.rgba(), context['key_pitch'] is not None),
+                              lambda: self._image(self.w, 3, draw_guide), x=0, y=self.y(guide['midi'])-self.y0-1.5)
+            item.setZ(4)
+            item.setWidth(max(0, min(self.w, (guide['start']-left)*self.scale)))
+            item.source = QRectF(0, 0, item.width()*self.dpr, 3*self.dpr)
+            item.setClip(True)
+        elif 'guide' in self.parts:
+            self.parts['guide'][-1].setVisible(False)
+        self._sync_notes_hint(b)
+        playback = b.playback;labels = []
+        if b.settings['liveNotes']:labels.append((localized(b.settings.get('language'), '主音'), playback['mainNote'], ''))
+        if b.settings['liveCurve']:
+            parts = playback['pitch'].split(' ', 1);labels.append((localized(b.settings.get('language'), '曲线'), parts[0], parts[1] if len(parts) > 1 else ''))
+        if labels:
+            width = 116*len(labels);bx = max(self.x0, min(x(b.t)-width/2, self.x0+self.w-width))
+            self._part('readout', (tuple(labels), b.dark, self.dpr), lambda: self._readout(labels), owner, bx-1, max(2, self.y0-56)-1).setZ(5)
+        elif 'readout' in self.parts:
+            self.parts['readout'][-1].setVisible(False)
+        self.last_sync_ms = (time.perf_counter()-started)*1000
+        self.sync_ms.append(self.last_sync_ms)
+        if len(self.sync_ms) > 2048:del self.sync_ms[:1024]
+        if len(self.tile_build_ms) > 256:del self.tile_build_ms[:128]
+        return True
+
     def _sync_grid(self,left,right,key):
         b = self.owner._controller
-        raw = self.span/8;spacing = 10**math.floor(math.log10(max(raw,.001)))
-        spacing *= next(v for v in [1,2,5,10] if v*spacing >= raw)
-        ticks = range(math.floor(left/spacing),math.ceil(right/spacing)+1)
-        color = '#2b2e34' if b.dark else '#edf0f3'
-        for i,tick in enumerate(ticks):
-            self._part(f'grid-{i}',(color,self.h,self.dpr),lambda:self._line_image(color,.5,self.h),
-                       x=(tick*spacing-left)*self.scale-1.5).setZ(0)
+        beats = getattr(b,'beat_times',None);bpm = getattr(b,'bpm',None)
+        times,is_bar = grid_ticks(left,right,self.span,beats,beat_period(beats,bpm),
+                                  getattr(b,'grid_phase',0),int(b.settings.get('beatsPerBar',4)),self.w)
+        beat_color = '#2b2e34' if b.dark else '#edf0f3'
+        bar_color = '#454a54' if b.dark else '#d6dbe3'
+        used = 0
+        for tick,bar in zip(times,is_bar):
+            color = bar_color if bar else beat_color
+            # Slots are reused; naming by beat index would grow without bound.
+            self._part(f'grid-{used}',(bool(bar),color,self.h,self.dpr),
+                       lambda color=color:self._line_image(color,.5,self.h),
+                       x=(tick-left)*self.scale-1.5).setZ(0)
+            used += 1
         for name,entry in self.parts.items():
-            if name.startswith('grid-') and int(name[5:]) >= len(ticks):entry[-1].setVisible(False)
+            if name.startswith('grid-') and int(name[5:])>=used:entry[-1].setVisible(False)
 
     def _sync_loop(self,b,left,key):
         if not b.loop:
@@ -366,10 +567,15 @@ class PlotLayers:
 
     def statistics(self):
         resident = {id(image):image for image in self.images.images.values()}
-        for mapping in [self.tiles,self.highlights,self.parts]:
+        cached_tiles = len(self.images.images); cache_bytes = self.images.bytes
+        for cache in getattr(self, 'track_images', {}).values():
+            cached_tiles += len(cache.images); cache_bytes += cache.bytes
+            for image in cache.images.values():
+                resident[id(image)] = image
+        for mapping in [self.tiles,self.highlights,self.parts,getattr(self,'track_tiles',{})]:
             for entry in mapping.values():
                 image = entry[-1].image;resident[id(image)] = image
-        return dict(active=self.active,tile_builds=self.tile_builds,cached_tiles=len(self.images.images),
+        return dict(active=self.active,tile_builds=self.tile_builds,cached_tiles=cached_tiles,
                     allocation_fallback=getattr(self.owner,'layer_allocation_failed',False),
-                    cpu_tile_cache_bytes=self.images.bytes,resident_image_bytes=sum(i.sizeInBytes() for i in resident.values()),
+                    cpu_tile_cache_bytes=cache_bytes,resident_image_bytes=sum(i.sizeInBytes() for i in resident.values()),
                     tile_build_ms=self.tile_build_ms[-256:],sync_ms=self.sync_ms[-2048:])

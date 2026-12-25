@@ -8,9 +8,10 @@ def main():
         '--analysis-worker': 'vocalpitchlab.analysis.analysis_worker',
         '--analyze': 'vocalpitchlab.analysis.analyze_song',
         '--presentation': 'vocalpitchlab.analysis.presentation_results',
+        '--track-notes': 'vocalpitchlab.analysis.track_notes',
     }
     if len(sys.argv) > 1 and sys.argv[1] in ('--help', '-h'):
-        print('VocalPitchLab: python main.py [--analyze FILE | --analysis-worker | --presentation]')
+        print('VocalPitchLab: python main.py [--analyze FILE | --analysis-worker | --presentation | --track-notes]')
         return 0
     if len(sys.argv) > 1 and sys.argv[1] in commands:
         module = commands[sys.argv.pop(1)]

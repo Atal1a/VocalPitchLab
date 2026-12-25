@@ -269,6 +269,43 @@ ENGLISH = {
     '当前安装包的 GPU 运行库不支持此显卡，请安装新版完整包': 'This GPU is unsupported by the installed runtime. Install a newer full package.',
     'GPU 自检时显存不足，暂用 CPU，请关闭占用显存的程序后重试': 'GPU memory ran out during the check. Close apps using the GPU and retry.',
     '显卡驱动版本过旧，请更新 NVIDIA 驱动后重试': 'Update your NVIDIA driver and retry.',
+    '节奏': 'Rhythm',
+    '拍号': 'Time signature',
+    '曲速': 'Tempo',
+    '%1 BPM · 估算': '%1 BPM · estimated',
+    '恢复自动': 'Use detected',
+    '自动 %1': 'Detected %1',
+    '曲速可在顶部控件组调整': 'Tempo is adjustable in the top control group.',
+    '正在更新节拍…': 'Updating tempo…',
+    '节拍已更新。': 'Tempo updated.',
+    '小节起点': 'Bar start',
+    '重新分析': 'Analyze again',
+    '正在重新分析': 'Analyzing again',
+    '音轨': 'Tracks',
+    '主旋律': 'Melody',
+    '显示音轨': 'Show track',
+    '隐藏音轨': 'Hide track',
+    '显示': 'Shown',
+    '隐藏': 'Hidden',
+    '隐藏该音轨曲线': 'Hide this track from the canvas',
+    '在画布叠加该音轨曲线': 'Overlay this track on the canvas',
+    '提取音符': 'Extract notes',
+    '重试提取': 'Retry notes',
+    '正在提取音符…': 'Extracting notes…',
+    '各轨独立音量/静音，可同时混音播放': 'Each track has independent volume/mute; all tracks play together',
+    '点击底部「音轨」→「提取音符」可显示主音': 'Click “Tracks” → “Extract notes” at the bottom to show the main notes',
+    '提取中…': 'Extracting…',
+    '提取失败': 'Extraction failed',
+    '音符已就绪': 'Notes ready',
+    '仅音高曲线': 'Pitch curve only',
+    '未分离': 'Not separated',
+    '当前音轨': 'Current track',
+    '当前': 'Current',
+    '已静音': 'Muted',
+    '该音轨尚未分离，请重新分析。': 'This track has not been separated. Analyze the song again.',
+    '该音轨音符已就绪。': 'Notes for this track are ready.',
+    '{track}音符已就绪。': '{track} notes are ready.',
+    '无法创建音符提取任务。': 'Could not create the note extraction task.',
 }
 
 
@@ -289,7 +326,7 @@ class InterfaceTranslator(QTranslator):
         return False
 
     def translate(self, context, sourceText, disambiguation=None, n=-1):
-        if context in ('Main', 'ViewControl', 'AnalysisPreview', 'TaskQueue', 'CacheManager'):
+        if context in ('Main', 'ViewControl', 'AnalysisPreview', 'TaskQueue', 'CacheManager', 'TrackBar'):
             return ENGLISH.get(sourceText)
         return None
 

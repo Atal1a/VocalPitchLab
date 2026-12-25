@@ -13,15 +13,15 @@ class NoAudioTrack(ValueError):
 
 
 def execute(file,result_file=None,standalone=True,separation='mel_bs',*,recording=None,stems_only=False,job_id=None,
-            expected_signature=None):
+            expected_signature=None,rebuild=0):
     prepare()
     # Stage locks expire before downstream stages read their inputs. Keep the
     # whole run protected until its final index and result have been published.
     with using_cache(DATA_ROOT):
-        _execute(file, result_file, standalone, separation, recording, stems_only, job_id, expected_signature)
+        _execute(file, result_file, standalone, separation, recording, stems_only, job_id, expected_signature, rebuild)
 
 
-def _execute(file, result_file, standalone, separation, recording, stems_only, job_id, expected_signature):
+def _execute(file, result_file, standalone, separation, recording, stems_only, job_id, expected_signature, rebuild):
     def progress(value, message):
         print('VPL_EVENT '+json.dumps(dict(progress=value, message=message), ensure_ascii=False), flush=True)
     def segment_progress(**event):
@@ -44,7 +44,7 @@ def _execute(file, result_file, standalone, separation, recording, stems_only, j
     from vocalpitchlab.analysis.production_pipeline import analyze
     song = analyze(source, separation, progress, recording=recording, stems_only=stems_only,
                    stems_ready=ready, segment_progress=segment_progress, curve_ready=curve_ready, vocals_ready=vocals_ready,
-                   expected_signature=expected_signature)
+                   expected_signature=expected_signature, rebuild=rebuild)
     if stems_only:
         if result_file:
             atomic_json(Path(result_file), dict(stems=song))
@@ -72,8 +72,10 @@ def main():
     p.add_argument('--separation', choices=SEPARATION_MODES, default='mel_bs')
     p.add_argument('--stems-only', action='store_true')
     p.add_argument('--recording', type=json.loads)
+    p.add_argument('--rebuild', type=int, default=0)
     args = p.parse_args()
-    execute(args.file,args.result_file,args.standalone,args.separation,recording=args.recording,stems_only=args.stems_only)
+    execute(args.file,args.result_file,args.standalone,args.separation,recording=args.recording,stems_only=args.stems_only,
+            rebuild=args.rebuild)
 
 
 if __name__ == '__main__':
